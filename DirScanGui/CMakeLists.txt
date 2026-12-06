@@ -5,7 +5,7 @@ project(DirScanGui VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
 
 # 自动运行 uic/moc/rcc（.ui 文件会被 uic 生成 ui_*.h）
 set(CMAKE_AUTOUIC ON)
@@ -19,6 +19,11 @@ qt_add_executable(DirScanGui
     mainwindow.cpp
     mainwindow.h
     mainwindow.ui
+    filetablemodel.cpp
+    filetablemodel.h
+    scanworker.cpp
+    scanworker.h
+    scantypes.h
 )
 
 target_link_libraries(DirScanGui PRIVATE Qt${QT_VERSION_MAJOR}::Widgets)
