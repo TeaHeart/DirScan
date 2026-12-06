@@ -37,6 +37,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(ui->browseButton, &QPushButton::clicked, this, &MainWindow::onBrowseClicked);
     connect(ui->scanButton, &QPushButton::clicked, this, &MainWindow::onScanButtonClicked);
+    connect(ui->clearButton, &QPushButton::clicked, this, &MainWindow::onClearClicked);
 }
 
 MainWindow::~MainWindow()
@@ -70,6 +71,13 @@ void MainWindow::onScanButtonClicked()
         stopScan();
     else
         startScan();
+}
+
+void MainWindow::onClearClicked()
+{
+    m_model->clearAll();
+    m_scannedCount = 0;
+    ui->statusbar->clearMessage();
 }
 
 void MainWindow::startScan()
@@ -148,6 +156,7 @@ void MainWindow::setScanning(bool scanning)
 {
     ui->folderPathEdit->setEnabled(!scanning);
     ui->browseButton->setEnabled(!scanning);
+    ui->clearButton->setEnabled(!scanning);
     ui->scanButton->setEnabled(true);
     ui->scanButton->setText(scanning ? tr("停止扫描") : tr("开始扫描"));
 }

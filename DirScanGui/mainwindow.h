@@ -26,6 +26,7 @@ public:
 private slots:
     void onBrowseClicked();
     void onScanButtonClicked();
+    void onClearClicked();
     void onEntriesFound(const FileEntryList &entries);
     void onScanFinished(qint64 filesScanned, bool stopped);
 
