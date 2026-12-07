@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scantypes.h"
+#include <DirScanCore/scantypes.h>
 
 #include <QElapsedTimer>
 #include <QMainWindow>

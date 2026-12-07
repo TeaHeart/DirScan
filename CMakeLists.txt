@@ -17,6 +17,10 @@ set(CMAKE_AUTORCC ON)
 
 qt_standard_project_setup()
 
-# 依赖方向：DirScanGui --> DirScanCore --> Qt6::Core
-add_subdirectory(DirScanCore)
-add_subdirectory(DirScanGui)
+# 依赖方向：src/gui --> src/core --> Qt6::Core
+#
+# 源码布局约定：
+#   src/core/   扫描内核（库），公开头在 include/DirScanCore/，实现放 src/
+#   src/gui/    界面（可执行程序），头文件都是内部实现，直接平铺
+add_subdirectory(src/core)
+add_subdirectory(src/gui)

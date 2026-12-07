@@ -2,7 +2,7 @@
 #include "ui_mainwindow.h"
 
 #include "filetablemodel.h"
-#include "scanworker.h"
+#include <DirScanCore/scanworker.h>
 
 #include <QComboBox>
 #include <QDir>

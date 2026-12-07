@@ -10,8 +10,8 @@ qt_add_executable(DirScanGui
     filetablemodel.h
 )
 
-# DirScanCore 的 PUBLIC 包含路径会把 scanworker.h / scantypes.h 带过来，
-# 因此 mainwindow.cpp 里的 #include "scanworker.h" 不需要改。
+# DirScanCore 的 PUBLIC 包含路径是 src/core/include，
+# 所以这里统一按 #include <DirScanCore/scanworker.h> 引用。
 target_link_libraries(DirScanGui PRIVATE Qt${QT_VERSION_MAJOR}::Widgets DirScanCore)
 
 set_target_properties(DirScanGui PROPERTIES

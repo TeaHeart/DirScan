@@ -1,7 +1,7 @@
 #pragma once
 
-#include "dirscancore_global.h"
-#include "scantypes.h"
+#include <DirScanCore/dirscancore_global.h>
+#include <DirScanCore/scantypes.h>
 
 #include <QObject>
 #include <QString>

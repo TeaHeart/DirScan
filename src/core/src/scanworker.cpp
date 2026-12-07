@@ -1,4 +1,4 @@
-#include "scanworker.h"
+#include <DirScanCore/scanworker.h>
 
 #include <QDir>
 #include <QDirListing>   // Qt 6.8 新增，惰性迭代，对大文件夹友好
