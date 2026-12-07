@@ -1,18 +1,5 @@
-cmake_minimum_required(VERSION 3.16)
-
-project(DirScanGui VERSION 0.1 LANGUAGES CXX)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
-
-# 自动运行 uic/moc/rcc（.ui 文件会被 uic 生成 ui_*.h）
-set(CMAKE_AUTOUIC ON)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-
-qt_standard_project_setup()
+# 只描述界面目标本身：project() / find_package() / qt_standard_project_setup()
+# 都由顶层 CMakeLists.txt 负责，这里重复会覆盖顶层选项。
 
 qt_add_executable(DirScanGui
     main.cpp
@@ -21,12 +8,11 @@ qt_add_executable(DirScanGui
     mainwindow.ui
     filetablemodel.cpp
     filetablemodel.h
-    scanworker.cpp
-    scanworker.h
-    scantypes.h
 )
 
-target_link_libraries(DirScanGui PRIVATE Qt${QT_VERSION_MAJOR}::Widgets)
+# DirScanCore 的 PUBLIC 包含路径会把 scanworker.h / scantypes.h 带过来，
+# 因此 mainwindow.cpp 里的 #include "scanworker.h" 不需要改。
+target_link_libraries(DirScanGui PRIVATE Qt${QT_VERSION_MAJOR}::Widgets DirScanCore)
 
 set_target_properties(DirScanGui PROPERTIES
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}

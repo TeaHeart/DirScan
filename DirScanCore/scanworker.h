@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dirscancore_global.h"
 #include "scantypes.h"
 
 #include <QObject>
@@ -18,7 +19,7 @@
 ///   - 队列空且没有线程在干活 = 全部扫完。
 ///
 /// 自身不碰任何 UI 对象，只产数据；结果仍然分批通过信号发出。
-class ScanWorker : public QObject
+class DIRSCANCORE_EXPORT ScanWorker : public QObject
 {
     Q_OBJECT
 
