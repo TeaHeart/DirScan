@@ -127,27 +127,33 @@ void ScanWorker::workerLoop()
         }
 
         // ---- 遍历这一个目录（非递归，子目录投回队列）----
+        //
+        // 这里没有 try/catch：QDirListing（Qt 6.8）不抛异常，迭代失败只是让
+        // const_iterator 立即 atEnd()，所以 catch(...) 是永远不会执行的死代码。
+        //
+        // 后果是注意不到的：目录打不开（拒绝访问、路径过长、坏链接等）时迭代 0 次，
+        // 与一个真正的空目录表现完全一致，失败被静默吞掉，最终依旧报"扫描完成"。
+        //
+        // TODO(扫描错误): 改成带 std::error_code 的枚举（std::filesystem）来拿到
+        // 失败原因，并把错误累计后经 finished 一并上报给界面。
+        // 详见 docs/scan-error-handling.md。
         std::deque<QString> subDirs;
-        try {
-            for (const auto &entry : QDirListing(dir)) {
-                if (m_stop.load(std::memory_order_relaxed))
-                    break;
+        for (const auto &entry : QDirListing(dir)) {
+            if (m_stop.load(std::memory_order_relaxed))
+                break;
 
-                if (entry.isDir()) {
-                    subDirs.push_back(entry.filePath());
-                    continue;
-                }
-                if (!entry.isFile())
-                    continue;
-
-                batch.append(FileEntry{entry.filePath(), static_cast<qint64>(entry.size())});
-                m_scanned.fetch_add(1, std::memory_order_relaxed);
-
-                if (batch.size() >= kFlushCount || flushTimer.elapsed() >= kFlushMs)
-                    flush();
+            if (entry.isDir()) {
+                subDirs.push_back(entry.filePath());
+                continue;
             }
-        } catch (...) {
-            // 单个目录读不了（权限、坏链接等）就跳过，不影响整体扫描
+            if (!entry.isFile())
+                continue;
+
+            batch.append(FileEntry{entry.filePath(), static_cast<qint64>(entry.size())});
+            m_scanned.fetch_add(1, std::memory_order_relaxed);
+
+            if (batch.size() >= kFlushCount || flushTimer.elapsed() >= kFlushMs)
+                flush();
         }
 
         // ---- 交还工作额度，顺便把子目录交给别人 ----
