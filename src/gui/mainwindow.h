@@ -13,7 +13,6 @@ namespace Ui {
 }
 QT_END_NAMESPACE
 
-class QThread;
 class FileTableModel;
 class ScanWorker;
 
@@ -50,8 +49,7 @@ private:
     Ui::MainWindow *ui;
     FileTableModel *m_model = nullptr;
 
-    QThread *m_thread = nullptr;
-    ScanWorker *m_worker = nullptr;
+    ScanWorker *m_worker = nullptr;  ///< 只在"正在扫描"期间非空，finished 回来即清
 
     QElapsedTimer m_elapsed;  ///< 本次扫描用时
     QTimer m_statusTimer;     ///< 每秒刷新一次状态栏，保证用时在没产出时也在走

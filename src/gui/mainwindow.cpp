@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QHeaderView>
+#include <QList>
 #include <QLocale>
 #include <QMessageBox>
 #include <QThread>
@@ -77,13 +78,19 @@ QString MainWindow::formatElapsed(qint64 ms)
 
 MainWindow::~MainWindow()
 {
-    if (m_worker) {
+    if (m_worker)
         m_worker->requestStop();
+
+    // 活着的扫描线程可能不止一个：上一轮刚发完 finished 的线程还在退出路上时，
+    // 用户就又点开了一轮。QThread 是本窗口的子对象，带着一个还在跑的线程一起
+    // 析构就是 "QThread: Destroyed while thread is still running"，所以退场前
+    // 把剩下的线程统统等干净——按子对象找，不依赖任何"当前线程"指针。
+    const QList<QThread *> threads = findChildren<QThread *>();
+    for (QThread *thread : threads) {
+        thread->quit();
+        thread->wait();
     }
-    if (m_thread) {
-        m_thread->quit();
-        m_thread->wait();
-    }
+
     delete ui;
 }
 
@@ -138,19 +145,21 @@ void MainWindow::startScan()
 
     // 4. 起工作线程。ScanWorker 是一次性对象：本次扫描的参数在构造时绑定，
     //    扫完（finished）就由 deleteLater 销毁，下次扫描重新 new 一个。
-    m_thread = new QThread(this);
+    //    QThread 也只由 Qt 管：是 this 的子对象，线程退出后自己 deleteLater，
+    //    所以下面不需要再留一个 m_thread 成员来记它。
+    auto *thread = new QThread(this);
     m_worker = new ScanWorker(m_scanDir, currentThreadCount());
-    m_worker->moveToThread(m_thread);
+    m_worker->moveToThread(thread);
 
-    connect(m_thread, &QThread::started, m_worker, &ScanWorker::start);
+    connect(thread, &QThread::started, m_worker, &ScanWorker::start);
     connect(m_worker, &ScanWorker::entriesFound, m_model, &FileTableModel::appendEntries);
     connect(m_worker, &ScanWorker::entriesFound, this, &MainWindow::onEntriesFound);
     connect(m_worker, &ScanWorker::finished, this, &MainWindow::onScanFinished);
-    connect(m_worker, &ScanWorker::finished, m_thread, &QThread::quit);
-    connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
-    connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
+    connect(m_worker, &ScanWorker::finished, thread, &QThread::quit);
+    connect(thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
 
-    m_thread->start();
+    thread->start();
 }
 
 void MainWindow::stopScan()
@@ -190,8 +199,9 @@ void MainWindow::updateElapsed()
 
 void MainWindow::onScanFinished(qint64 filesScanned, bool stopped)
 {
-    m_worker = nullptr;   // 对象由 deleteLater 释放
-    m_thread = nullptr;
+    // 只放掉 worker（线程退出时由 deleteLater 释放），按钮逻辑拿它当"正在扫描"的判据。
+    // QThread 还在退出路上，这里不碰它：它的生命周期完全由 Qt 管。
+    m_worker = nullptr;
 
     updateElapsed();      // 停表之前把最终用时定稿
     setScanning(false);   // 顺带停掉定时器
