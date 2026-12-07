@@ -2,7 +2,7 @@
 
 记录"如何检测文件或文件夹扫描失败"的问题分析、Qt 的异常风格说明，以及跨平台方案的示例代码。
 
-相关文件：`DirScanCore/scanworker.cpp`、`DirScanCore/scantypes.h`
+相关文件：`src/core/src/scanworker.cpp`、`src/core/include/DirScanCore/scantypes.h`
 
 ---
 
@@ -295,10 +295,10 @@ void scanErrorsReady(const ScanErrorList &errors, int overflow);  // 收尾一�
 
 ## 7. 改动清单
 
-1. `scantypes.h`：加 `ScanError` / `ScanErrorList`，注册元类型。
-2. 新增 `DirScanCore/directorylister.h/.cpp`：把 5.2 / 5.3 的代码独立出来，`ScanWorker` 只调它。
-3. `scanworker.cpp`：`workerLoop()` 里的 `QDirListing` 循环换成 `listOneDirectory()`；错误累计进成员；`finished` 增带统计量。
-4. `DirScanGui/mainwindow.cpp`：`onScanFinished()` 显示"共 N 个文件；M 项无法访问"，提供明细入口。
+1. `src/core/include/DirScanCore/scantypes.h`：加 `ScanError` / `ScanErrorList`，注册元类型。
+2. 新增 `src/core/include/DirScanCore/directorylister.h` + `src/core/src/directorylister.cpp`：把 5.2 / 5.3 的代码独立出来，`ScanWorker` 只调它。
+3. `src/core/src/scanworker.cpp`：`workerLoop()` 里的 `QDirListing` 循环换成 `listOneDirectory()`；错误累计进成员；`finished` 增带统计量。
+4. `src/gui/mainwindow.cpp`：`onScanFinished()` 显示"共 N 个文件；M 项无法访问"，提供明细入口。
 5. 行为变化（需确认）：隐藏文件会出现在结果里（`QDirListing` 默认不含）；符号链接不再被跟随，只记链接自身。
 
 ## 8. 备注

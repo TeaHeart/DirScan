@@ -136,7 +136,7 @@ void ScanWorker::workerLoop()
         //
         // TODO(扫描错误): 改成带 std::error_code 的枚举（std::filesystem）来拿到
         // 失败原因，并把错误累计后经 finished 一并上报给界面。
-        // 详见 docs/scan-error-handling.md。
+        // 详见 docs/dev/01-scan-error-handling.md。
         std::deque<QString> subDirs;
         for (const auto &entry : QDirListing(dir)) {
             if (m_stop.load(std::memory_order_relaxed))
