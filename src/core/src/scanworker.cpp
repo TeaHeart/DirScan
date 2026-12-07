@@ -68,14 +68,37 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
+bool ScanWorker::advanceTo(ScanState to)
+{
+    ScanState cur = m_state.load(std::memory_order_acquire);
+    for (;;) {
+        if (cur == to)
+            return false;  // 已经是这个状态，不重复发信号
+        if (cur == ScanState::Completed || cur == ScanState::Stopped)
+            return false;  // 终态不再变化
+        if (to == ScanState::Scanning && cur != ScanState::Ready)
+            return false;  // 只有 Ready 能进 Scanning
+
+        // CAS 成功的那一刻同时把之前写的 m_stop 发布出去（release），
+        // 所以"状态已经是 Stopping"必然意味着"停止请求已经落地"。
+        if (m_state.compare_exchange_weak(cur, to, std::memory_order_acq_rel))
+            return true;
+    }
+}
+
 void ScanWorker::start()
 {
-    // 一次性对象：队列、计数、停止标志都在构造时就位，这里不做重置。
+    // 一次性对象：目录队列、停止标志都在构造时就位，这里不做重置。
     // 误调第二次（比如事件循环重入）不能真的再起一批线程，直接返回更安全。
     Q_ASSERT_X(!m_started, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
     if (m_started)
         return;
     m_started = true;
+
+    // 正常路径 Ready → Scanning。如果界面抢在 start() 真正跑起来之前就点了停止，
+    // 状态已经是 Stopping，advanceTo() 会拒绝倒回 Scanning。
+    if (advanceTo(ScanState::Scanning))
+        emit stateChanged(ScanState::Scanning);
 
     std::vector<std::thread> threads;
     threads.reserve(m_threadCount);
@@ -84,8 +107,13 @@ void ScanWorker::start()
     for (auto &thread : threads)
         thread.join();
 
-    emit finished(m_scanned.load(std::memory_order_relaxed),
-                  m_stop.load(std::memory_order_relaxed));
+    // 收尾：以这一瞬间的停止标志决定落在哪个终态，并强制终态可达。
+    // 终态就是对外唯一的"结束"通知：此时所有 entriesFound 都已经发出去了
+    // （每个线程退出前都会 flush 一次），界面按批次累计出来的条数就是总数。
+    const ScanState finalState = m_stop.load(std::memory_order_relaxed) ? ScanState::Stopped
+                                                                      : ScanState::Completed;
+    if (advanceTo(finalState))
+        emit stateChanged(finalState);
 }
 
 void ScanWorker::workerLoop()
@@ -135,8 +163,8 @@ void ScanWorker::workerLoop()
         // 与一个真正的空目录表现完全一致，失败被静默吞掉，最终依旧报"扫描完成"。
         //
         // TODO(扫描错误): 改成带 std::error_code 的枚举（std::filesystem）来拿到
-        // 失败原因，并把错误累计后经 finished 一并上报给界面。
-        // 详见 docs/dev/01-scan-error-handling.md。
+        // 失败原因，并把错误累计后上报给界面（终态信号要带上统计量，或者单开一个
+        // 收尾信号）。详见 docs/dev/01-scan-error-handling.md。
         std::deque<QString> subDirs;
         for (const auto &entry : QDirListing(dir)) {
             if (m_stop.load(std::memory_order_relaxed))
@@ -150,7 +178,6 @@ void ScanWorker::workerLoop()
                 continue;
 
             batch.append(FileEntry{entry.filePath(), static_cast<qint64>(entry.size())});
-            m_scanned.fetch_add(1, std::memory_order_relaxed);
 
             if (batch.size() >= kFlushCount || flushTimer.elapsed() >= kFlushMs)
                 flush();
@@ -171,6 +198,13 @@ void ScanWorker::workerLoop()
 
 void ScanWorker::requestStop()
 {
+    // 先落停止标志（workerLoop 每处理一个条目都会查它），状态只是给界面看的。
+    // 顺序不能反：状态一旦是 Stopping，就必须意味着停止请求已经生效。
     m_stop.store(true, std::memory_order_relaxed);
+
+    // Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
+    if (advanceTo(ScanState::Stopping))
+        emit stateChanged(ScanState::Stopping);
+
     m_cv.notify_all();  // 唤醒还阻塞在队列上的线程
 }

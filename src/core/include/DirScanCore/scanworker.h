@@ -19,8 +19,13 @@
 ///   - 队列空且没有线程在干活 = 全部扫完。
 ///
 /// 一次扫描 = 一个对象：扫描参数在构造时绑定，start() 只能调用一次，
-/// 发完 finished 就可以删掉。要再扫一次就 new 一个新对象——队列、计数、
-/// 停止标志这些状态没有"回到初始值"的逻辑，复用只会把上次的残留带进来。
+/// 走到终态（Completed / Stopped）就可以删掉。要再扫一次就 new 一个新对象——
+/// 目录队列、停止标志这些状态没有"回到初始值"的逻辑，复用只会把上次的残留带进来。
+///
+/// 生命周期状态见 ScanState：每次迁移都通过 stateChanged 单向下发，
+/// 界面据此决定按钮文字/可用性、输入控件禁用、计时器启停和收尾文案。
+/// 终态就是唯一的"结束信号"，不再另发一个 finished——免得两套信号还得对齐。
+/// 也不要跨线程去问对象"你现在什么状态"（对象可能已经析构），只认信号。
 ///
 /// 自身不碰任何 UI 对象，只产数据；结果仍然分批通过信号发出。
 class DIRSCANCORE_EXPORT ScanWorker : public QObject
@@ -47,17 +52,30 @@ public slots:
     /// 只能调用一次，第二次调用会直接返回（一次性对象，状态不重置）。
     void start();
 
-    /// 线程安全，可随时从别的线程调用。
+    /// 请求停止。线程安全，可随时从别的线程调用。
     void requestStop();
 
 signals:
+    /// 状态发生迁移（Ready → Scanning → Stopping → Completed/Stopped）。
+    /// 连接方式由 Qt 自动处理：本对象在工作线程，界面在 GUI 线程，走 queued。
+    /// 终态同时也是"扫完了"的通知：结果条数以之前 entriesFound 累计的为准
+    /// （它们一定都在终态之前发出，见 start() 里的注释）。
+    void stateChanged(ScanState state);
+
     /// 每收集到一批结果就发一次（并非每个文件一次，避免界面被信号淹没）
     void entriesFound(const FileEntryList &entries);
-    void finished(qint64 filesScanned, bool stopped);
 
 private:
     /// 扫描线程的主循环：反复"领目录 → 遍历 → 交还"，直到没有活可干或被要求停止。
     void workerLoop();
+
+    /// 状态迁移的唯一入口，规则集中在这里：
+    ///   - 终态（Completed / Stopped）不再变化，同一状态不重复迁移；
+    ///   - 只有 Ready 能进 Scanning（防止"点停止早于 start()"时状态倒回去）；
+    ///   - 任何非终态都能直接进终态（"停止"和"扫完"撞在一起时不能把状态卡住），
+    ///     另外只有 Ready / Scanning 能进 Stopping。
+    /// @return true 表示真的迁移了，调用方负责发 stateChanged
+    bool advanceTo(ScanState to);
 
     const int m_threadCount;  ///< 构造函数里夹到 [1, maxThreadCount()] 的线程数
 
@@ -66,7 +84,7 @@ private:
     std::deque<QString> m_dirQueue;  ///< 待扫描目录，所有扫描线程共享
     int m_busyWorkers = 0;           ///< 正在遍历目录的线程数
 
-    bool m_started = false;          ///< start() 只许跑一次
+    bool m_started = false;                       ///< start() 只许跑一次
+    std::atomic<ScanState> m_state{ScanState::Ready};
     std::atomic_bool m_stop{false};
-    std::atomic<qint64> m_scanned{0};
 };

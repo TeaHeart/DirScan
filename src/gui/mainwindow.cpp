@@ -19,8 +19,9 @@ MainWindow::MainWindow(QWidget *parent)
 {
     ui->setupUi(this);
 
-    // 跨线程传 FileEntryList 需要注册
+    // 跨线程传 FileEntryList / ScanState 需要注册
     qRegisterMetaType<FileEntryList>("FileEntryList");
+    qRegisterMetaType<ScanState>("ScanState");
 
     m_model = new FileTableModel(this);
     ui->resultTable->setModel(m_model);
@@ -109,7 +110,8 @@ void MainWindow::onBrowseClicked()
 
 void MainWindow::onScanButtonClicked()
 {
-    if (m_worker)
+    // 按钮文字和这里的分支同源：只有"扫描中"时它才是"停止扫描"
+    if (m_state == ScanState::Scanning)
         stopScan();
     else
         startScan();
@@ -133,18 +135,15 @@ void MainWindow::startScan()
         return;
     }
 
-    // 2. 清空表格，计时开始
+    // 2. 清空表格与计数。按钮/输入/计时器不在这里改，一律等 worker 的
+    //    stateChanged 回来统一刷新——界面只是状态的消费者。
     m_model->clearAll();
     m_scannedCount = 0;
-    m_elapsed.start();
+    m_elapsed.invalidate();
+    ui->elapsedLabel->clear();
 
-    // 3. 禁用输入框、线程数下拉框与选择按钮，按钮文字改为"停止扫描"
-    setScanning(true);
-    updateStatus();
-    updateElapsed();
-
-    // 4. 起工作线程。ScanWorker 是一次性对象：本次扫描的参数在构造时绑定，
-    //    扫完（finished）就由 deleteLater 销毁，下次扫描重新 new 一个。
+    // 3. 起工作线程。ScanWorker 是一次性对象：本次扫描的参数在构造时绑定，
+    //    走到终态就由 deleteLater 销毁，下次扫描重新 new 一个。
     //    QThread 也只由 Qt 管：是 this 的子对象，线程退出后自己 deleteLater，
     //    所以下面不需要再留一个 m_thread 成员来记它。
     auto *thread = new QThread(this);
@@ -152,23 +151,68 @@ void MainWindow::startScan()
     m_worker->moveToThread(thread);
 
     connect(thread, &QThread::started, m_worker, &ScanWorker::start);
+    connect(m_worker, &ScanWorker::stateChanged, this, &MainWindow::onScanStateChanged);
+    // 终态即收线：worker 只有 stateChanged 一个"结束"通知，线程也跟着它退出。
+    // 这条连接排在上面那条之后，保证界面先处理完终态（放掉 m_worker、定稿用时）
+    // 再让线程退出。
+    connect(m_worker, &ScanWorker::stateChanged, thread, [thread](ScanState state) {
+        if (state == ScanState::Completed || state == ScanState::Stopped)
+            thread->quit();
+    });
     connect(m_worker, &ScanWorker::entriesFound, m_model, &FileTableModel::appendEntries);
     connect(m_worker, &ScanWorker::entriesFound, this, &MainWindow::onEntriesFound);
-    connect(m_worker, &ScanWorker::finished, this, &MainWindow::onScanFinished);
-    connect(m_worker, &ScanWorker::finished, thread, &QThread::quit);
     connect(thread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+
+    // Scanning 回来之前先按住按钮：否则这段空档里再点一次会被当成"停止"。
+    ui->scanButton->setEnabled(false);
 
     thread->start();
 }
 
 void MainWindow::stopScan()
 {
-    if (!m_worker)
-        return;
+    // 按钮/状态栏都由 worker 的 stateChanged(Stopping) 带回来（requestStop 是从
+    // GUI 线程调的，那条连接是直连，界面当场就切到"停止中"）。
+    if (m_worker)
+        m_worker->requestStop();
+}
 
-    ui->scanButton->setEnabled(false);  // 等 finished 回来再恢复，避免重复点击
-    m_worker->requestStop();
+void MainWindow::onScanStateChanged(ScanState state)
+{
+    // 界面的启用/禁用、文字、计时器、收尾文案都只在这一个函数里改。
+    m_state = state;
+
+    const bool active = (state == ScanState::Scanning || state == ScanState::Stopping);
+
+    ui->folderPathEdit->setEnabled(!active);
+    ui->browseButton->setEnabled(!active);
+    ui->threadCountCombo->setEnabled(!active);
+    ui->clearButton->setEnabled(!active);
+    ui->scanButton->setText(active ? tr("停止扫描") : tr("开始扫描"));
+    ui->scanButton->setEnabled(state != ScanState::Stopping);  // 停止中不许再点
+
+    switch (state) {
+    case ScanState::Scanning:
+        m_elapsed.start();
+        m_statusTimer.start();
+        updateElapsed();  // 立刻显示"用时 0.0 秒"，别等第一次 tick
+        break;
+    case ScanState::Stopping:
+        break;  // 计时器继续跑，状态栏已经写着"正在停止扫描…"
+    case ScanState::Ready:
+    case ScanState::Completed:
+    case ScanState::Stopped:
+        // 终态 = 这一轮结束了：放掉 worker（它随后由线程退出的 deleteLater 释放），
+        // 停掉计时器并把最终用时定稿。条数这时已经收齐——所有 entriesFound 都在
+        // 终态之前发出，队列是 FIFO 的，所以 m_scannedCount 就是总数。
+        m_worker = nullptr;
+        m_statusTimer.stop();
+        updateElapsed();
+        break;
+    }
+
+    updateStatus();
 }
 
 void MainWindow::onEntriesFound(const FileEntryList &entries)
@@ -179,44 +223,31 @@ void MainWindow::onEntriesFound(const FileEntryList &entries)
 
 void MainWindow::updateStatus()
 {
+    // 状态栏的唯一写入口：文案只由状态决定，进行中/收尾都在这里分派。
     const QString scanned = QLocale().toString(m_scannedCount);
 
-    ui->statusbar->showMessage(tr("正在扫描：%1 — 已扫描 %2 个文件")
-                                    .arg(QDir::toNativeSeparators(m_scanDir), scanned));
+    QString msg;
+    switch (m_state) {
+    case ScanState::Ready:
+        break;
+    case ScanState::Scanning:
+        msg = tr("正在扫描，已扫描 %1 个文件").arg(scanned);
+        break;
+    case ScanState::Stopping:
+        msg = tr("正在停止扫描，已扫描 %1 个文件").arg(scanned);
+        break;
+    case ScanState::Completed:
+        msg = tr("扫描完成，共扫描 %1 个文件").arg(scanned);
+        break;
+    case ScanState::Stopped:
+        msg = tr("扫描已停止，共扫描 %1 个文件").arg(scanned);
+        break;
+    }
+
+    ui->statusbar->showMessage(msg);
 }
 
 void MainWindow::updateElapsed()
 {
     ui->elapsedLabel->setText(tr("用时 %1").arg(formatElapsed(m_elapsed.elapsed())));
-}
-
-void MainWindow::onScanFinished(qint64 filesScanned, bool stopped)
-{
-    // 只放掉 worker（线程退出时由 deleteLater 释放），按钮逻辑拿它当"正在扫描"的判据。
-    // QThread 还在退出路上，这里不碰它：它的生命周期完全由 Qt 管。
-    m_worker = nullptr;
-
-    updateElapsed();      // 停表之前把最终用时定稿
-    setScanning(false);   // 恢复状态
-
-    ui->statusbar->showMessage(stopped
-        ? tr("扫描已停止，共扫描 %1 个文件").arg(QLocale().toString(filesScanned))
-        : tr("扫描完成，共扫描 %1 个文件").arg(QLocale().toString(filesScanned)));
-}
-
-void MainWindow::setScanning(bool scanning)
-{
-    ui->folderPathEdit->setEnabled(!scanning);
-    ui->browseButton->setEnabled(!scanning);
-    ui->threadCountCombo->setEnabled(!scanning);
-    ui->clearButton->setEnabled(!scanning);
-    ui->scanButton->setEnabled(true);
-    ui->scanButton->setText(scanning ? tr("停止扫描") : tr("开始扫描"));
-
-    // 只在扫描期间让状态栏每秒自刷新
-    if (scanning) {
-        m_statusTimer.start();
-    } else {
-        m_statusTimer.stop();
-    }
 }

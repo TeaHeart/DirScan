@@ -28,13 +28,12 @@ private slots:
     void onBrowseClicked();
     void onScanButtonClicked();
     void onClearClicked();
+    void onScanStateChanged(ScanState state);
     void onEntriesFound(const FileEntryList &entries);
-    void onScanFinished(qint64 filesScanned, bool stopped);
 
 private:
     void startScan();
     void stopScan();
-    void setScanning(bool scanning);
     void updateStatus();
     /// 刷新「用时」标签（与状态栏分开，免得两边的文字互相覆盖）
     void updateElapsed();
@@ -49,7 +48,11 @@ private:
     Ui::MainWindow *ui;
     FileTableModel *m_model = nullptr;
 
-    ScanWorker *m_worker = nullptr;  ///< 只在"正在扫描"期间非空，finished 回来即清
+    ScanWorker *m_worker = nullptr;  ///< 只在扫描期间非空，走到终态即清
+
+    /// worker 最近一次报上来的状态（只由 onScanStateChanged 写）。
+    /// 状态栏文案和按钮分支都读它，避免再散出第二个"我在不在停止"的布尔量。
+    ScanState m_state = ScanState::Ready;
 
     QElapsedTimer m_elapsed;  ///< 本次扫描用时
     QTimer m_statusTimer;     ///< 每秒刷新一次状态栏，保证用时在没产出时也在走
