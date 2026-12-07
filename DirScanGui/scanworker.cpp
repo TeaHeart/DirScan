@@ -1,18 +1,43 @@
 #include "scanworker.h"
 
 #include <QDir>
-#include <QDirListing>   // Qt 6.8 新增，惰性迭代，对大目录友好
+#include <QDirListing>   // Qt 6.8 新增，惰性迭代，对大文件夹友好
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QThread>
+
+#include <algorithm>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 constexpr int    kFlushCount = 128;  // 攒够多少条就刷新到表格
 constexpr qint64 kFlushMs    = 50;   // 或者距上次刷新超过多少毫秒
+constexpr int    kMaxThreads = 16;   // 线程数上限，目录再多也别开太多去抢锁
 } // namespace
+
+int ScanWorker::maxThreadCount()
+{
+    return kMaxThreads;
+}
+
+int ScanWorker::defaultThreadCount()
+{
+    // 目录遍历主要是 IO 等待，线程数取 CPU 核心数即可
+    return std::clamp(QThread::idealThreadCount(), 1, kMaxThreads);
+}
 
 ScanWorker::ScanWorker(QObject *parent)
     : QObject(parent)
 {
+}
+
+ScanWorker::~ScanWorker()
+{
+    // 正常情况下线程已经在 start() 里 join 过了；这里只是兜底，避免还有线程在等队列。
+    m_stop.store(true, std::memory_order_relaxed);
+    m_cv.notify_all();
 }
 
 bool ScanWorker::validateDirectory(const QString &dir, QString *error)
@@ -38,19 +63,40 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
-void ScanWorker::start(const QString &dir)
+void ScanWorker::start(const QString &dir, int threadCount)
 {
-    m_stop.store(false, std::memory_order_relaxed);
+    const int count = threadCount > 0 ? std::clamp(threadCount, 1, kMaxThreads)
+                                      : defaultThreadCount();
 
+    m_stop.store(false, std::memory_order_relaxed);
+    m_scanned.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dirQueue.clear();
+        m_dirQueue.push_back(dir);
+        m_busyWorkers = 0;
+    }
+
+    std::vector<std::thread> threads;
+    threads.reserve(count);
+    for (int i = 0; i < count; ++i)
+        threads.emplace_back([this] { workerLoop(); });
+    for (auto &thread : threads)
+        thread.join();
+
+    emit finished(m_scanned.load(std::memory_order_relaxed),
+                  m_stop.load(std::memory_order_relaxed));
+}
+
+void ScanWorker::workerLoop()
+{
+    // 每个线程自己攒批、自己发信号。emit 跨线程到 GUI 线程，Qt 会自动走 queued 连接。
     FileEntryList batch;
     batch.reserve(kFlushCount);
 
     QElapsedTimer flushTimer;
     flushTimer.start();
 
-    qint64 scanned = 0;
-
-    // 攒批刷新：界面看起来仍是"扫到一个显示一个"，但不会被几万次信号拖垮
     const auto flush = [this, &batch, &flushTimer]() {
         if (batch.isEmpty())
             return;
@@ -59,31 +105,66 @@ void ScanWorker::start(const QString &dir)
         flushTimer.restart();
     };
 
-    const auto shouldFlush = [this, &batch, &flushTimer]() {
-        return m_stop.load(std::memory_order_relaxed)
-               || batch.size() >= kFlushCount
-               || flushTimer.elapsed() >= kFlushMs;
-    };
+    for (;;) {
+        // ---- 领一个目录 ----
+        QString dir;
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this] {
+                return m_stop.load(std::memory_order_relaxed)
+                       || !m_dirQueue.empty()
+                       || m_busyWorkers == 0;
+            });
 
-    for (const auto &entry : QDirListing(dir, QDirListing::IteratorFlag::Recursive)) {
-        if (m_stop.load(std::memory_order_relaxed))
-            break;
-        if (!entry.isFile())
-            continue;
+            if (m_stop.load(std::memory_order_relaxed))
+                break;
+            if (m_dirQueue.empty())
+                break;  // 队列空 + 没有线程在干活 = 全部扫完
 
-        batch.append(FileEntry{entry.filePath(), entry.size()});
-        ++scanned;
+            dir = m_dirQueue.front();
+            m_dirQueue.pop_front();
+            ++m_busyWorkers;
+        }
 
-        if (shouldFlush())
-            flush();
+        // ---- 遍历这一个目录（非递归，子目录投回队列）----
+        std::deque<QString> subDirs;
+        try {
+            for (const auto &entry : QDirListing(dir)) {
+                if (m_stop.load(std::memory_order_relaxed))
+                    break;
+
+                if (entry.isDir()) {
+                    subDirs.push_back(entry.filePath());
+                    continue;
+                }
+                if (!entry.isFile())
+                    continue;
+
+                batch.append(FileEntry{entry.filePath(), static_cast<qint64>(entry.size())});
+                m_scanned.fetch_add(1, std::memory_order_relaxed);
+
+                if (batch.size() >= kFlushCount || flushTimer.elapsed() >= kFlushMs)
+                    flush();
+            }
+        } catch (...) {
+            // 单个目录读不了（权限、坏链接等）就跳过，不影响整体扫描
+        }
+
+        // ---- 交还工作额度，顺便把子目录交给别人 ----
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            --m_busyWorkers;
+            for (auto &sub : subDirs)
+                m_dirQueue.push_back(std::move(sub));
+        }
+        m_cv.notify_all();  // 可能是"有新目录了"，也可能是"我干完了，看看是不是该收尾"
     }
 
-    flush();
-
-    emit finished(scanned, m_stop.load(std::memory_order_relaxed));
+    flush();  // 停止时把已经扫到、还没发出去的那批也发出去
 }
 
 void ScanWorker::requestStop()
 {
     m_stop.store(true, std::memory_order_relaxed);
+    m_cv.notify_all();  // 唤醒还阻塞在队列上的线程
 }

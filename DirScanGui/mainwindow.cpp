@@ -4,6 +4,7 @@
 #include "filetablemodel.h"
 #include "scanworker.h"
 
+#include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QHeaderView>
@@ -38,6 +39,40 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->browseButton, &QPushButton::clicked, this, &MainWindow::onBrowseClicked);
     connect(ui->scanButton, &QPushButton::clicked, this, &MainWindow::onScanButtonClicked);
     connect(ui->clearButton, &QPushButton::clicked, this, &MainWindow::onClearClicked);
+
+    // 扫到大目录里长时间没有新文件时，也要让用时继续走
+    m_statusTimer.setInterval(1000);
+    connect(&m_statusTimer, &QTimer::timeout, this, &MainWindow::updateElapsed);
+
+    populateThreadCounts();
+}
+
+void MainWindow::populateThreadCounts()
+{
+    QComboBox *combo = ui->threadCountCombo;
+    combo->clear();
+
+    const int maxThreads = ScanWorker::maxThreadCount();
+    for (int i = 1; i <= maxThreads; ++i)
+        combo->addItem(QString::number(i), i);
+
+    const int preferred = ScanWorker::defaultThreadCount();
+    const int index = combo->findData(preferred);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+int MainWindow::currentThreadCount() const
+{
+    return ui->threadCountCombo->currentData().toInt();
+}
+
+QString MainWindow::formatElapsed(qint64 ms)
+{
+    if (ms < 60000)
+        return tr("%1 秒").arg(QString::number(ms / 1000.0, 'f', 1));
+
+    const qint64 seconds = ms / 1000;
+    return tr("%1 分 %2 秒").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
 }
 
 MainWindow::~MainWindow()
@@ -77,6 +112,8 @@ void MainWindow::onClearClicked()
 {
     m_model->clearAll();
     m_scannedCount = 0;
+    m_elapsed.invalidate();
+    ui->elapsedLabel->clear();
     ui->statusbar->clearMessage();
 }
 
@@ -89,13 +126,15 @@ void MainWindow::startScan()
         return;
     }
 
-    // 2. 清空表格
+    // 2. 清空表格，计时开始
     m_model->clearAll();
     m_scannedCount = 0;
+    m_elapsed.start();
 
-    // 3. 禁用输入框与选择按钮，按钮文字改为"停止扫描"
+    // 3. 禁用输入框、线程数下拉框与选择按钮，按钮文字改为"停止扫描"
     setScanning(true);
     updateStatus();
+    updateElapsed();
 
     // 4. 起工作线程
     m_thread = new QThread(this);
@@ -103,8 +142,9 @@ void MainWindow::startScan()
     m_worker->moveToThread(m_thread);
 
     const QString dir = m_scanDir;
-    connect(m_thread, &QThread::started, m_worker, [worker = m_worker, dir] {
-        worker->start(dir);
+    const int threadCount = currentThreadCount();
+    connect(m_thread, &QThread::started, m_worker, [worker = m_worker, dir, threadCount] {
+        worker->start(dir, threadCount);
     });
     connect(m_worker, &ScanWorker::entriesFound, m_model, &FileTableModel::appendEntries);
     connect(m_worker, &ScanWorker::entriesFound, this, &MainWindow::onEntriesFound);
@@ -122,8 +162,9 @@ void MainWindow::stopScan()
         return;
 
     ui->scanButton->setEnabled(false);  // 等 finished 回来再恢复，避免重复点击
-    ui->statusbar->showMessage(tr("正在停止扫描…（已扫描 %1 个文件）")
-                                   .arg(QLocale().toString(m_scannedCount)));
+    m_stopping = true;
+    updateStatus();
+    updateElapsed();                    // 定时器还在跑，之后每秒继续刷新
     m_worker->requestStop();
 }
 
@@ -135,9 +176,19 @@ void MainWindow::onEntriesFound(const FileEntryList &entries)
 
 void MainWindow::updateStatus()
 {
-    ui->statusbar->showMessage(tr("正在扫描：%1 — 已扫描 %2 个文件")
-                                   .arg(QDir::toNativeSeparators(m_scanDir),
-                                        QLocale().toString(m_scannedCount)));
+    const QString scanned = QLocale().toString(m_scannedCount);
+
+    if (m_stopping) {
+        ui->statusbar->showMessage(tr("正在停止扫描…（已扫描 %1 个文件）").arg(scanned));
+    } else {
+        ui->statusbar->showMessage(tr("正在扫描：%1 — 已扫描 %2 个文件")
+                                       .arg(QDir::toNativeSeparators(m_scanDir), scanned));
+    }
+}
+
+void MainWindow::updateElapsed()
+{
+    ui->elapsedLabel->setText(tr("用时 %1").arg(formatElapsed(m_elapsed.elapsed())));
 }
 
 void MainWindow::onScanFinished(qint64 filesScanned, bool stopped)
@@ -145,7 +196,8 @@ void MainWindow::onScanFinished(qint64 filesScanned, bool stopped)
     m_worker = nullptr;   // 对象由 deleteLater 释放
     m_thread = nullptr;
 
-    setScanning(false);
+    updateElapsed();      // 停表之前把最终用时定稿
+    setScanning(false);   // 顺带停掉定时器
 
     ui->statusbar->showMessage(stopped
         ? tr("扫描已停止，共扫描 %1 个文件").arg(QLocale().toString(filesScanned))
@@ -156,7 +208,16 @@ void MainWindow::setScanning(bool scanning)
 {
     ui->folderPathEdit->setEnabled(!scanning);
     ui->browseButton->setEnabled(!scanning);
+    ui->threadCountCombo->setEnabled(!scanning);
     ui->clearButton->setEnabled(!scanning);
     ui->scanButton->setEnabled(true);
     ui->scanButton->setText(scanning ? tr("停止扫描") : tr("开始扫描"));
+
+    // 只在扫描期间让状态栏每秒自刷新
+    if (scanning) {
+        m_stopping = false;
+        m_statusTimer.start();
+    } else {
+        m_statusTimer.stop();
+    }
 }

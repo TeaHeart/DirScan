@@ -34,6 +34,37 @@
         </property>
        </widget>
       </item>
+     </layout>
+    </item>
+    <item>
+     <layout class="QHBoxLayout" name="optionLayout">
+      <item>
+       <widget class="QLabel" name="threadCountLabel">
+        <property name="text">
+         <string>扫描线程数</string>
+        </property>
+        <property name="buddy">
+         <cstring>threadCountCombo</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="threadCountCombo">
+        <property name="toolTip">
+         <string>同时遍历目录的线程数量；扫描期间不可修改</string>
+        </property>
+        <item>
+         <property name="text">
+          <string>1</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>2</string>
+         </property>
+        </item>
+       </widget>
+      </item>
       <item>
        <widget class="QPushButton" name="scanButton">
         <property name="text">
@@ -50,6 +81,35 @@
          <string>清空</string>
         </property>
        </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="elapsedLabel">
+        <property name="minimumSize">
+         <size>
+          <width>110</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="toolTip">
+         <string>本次扫描已用时间</string>
+        </property>
+        <property name="text">
+         <string/>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer name="optionSpacer">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="sizeHint" stdset="0">
+         <size>
+          <width>40</width>
+          <height>20</height>
+         </size>
+        </property>
+       </spacer>
       </item>
      </layout>
     </item>
