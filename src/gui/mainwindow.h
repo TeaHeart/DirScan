@@ -55,5 +55,4 @@ private:
     QTimer m_statusTimer;     ///< 每秒刷新一次状态栏，保证用时在没产出时也在走
     QString m_scanDir;
     qint64 m_scannedCount = 0;
-    bool m_stopping = false;  ///< 已经点了停止，正在等工作线程收尾
 };

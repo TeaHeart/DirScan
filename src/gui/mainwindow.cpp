@@ -168,9 +168,6 @@ void MainWindow::stopScan()
         return;
 
     ui->scanButton->setEnabled(false);  // 等 finished 回来再恢复，避免重复点击
-    m_stopping = true;
-    updateStatus();
-    updateElapsed();                    // 定时器还在跑，之后每秒继续刷新
     m_worker->requestStop();
 }
 
@@ -184,12 +181,8 @@ void MainWindow::updateStatus()
 {
     const QString scanned = QLocale().toString(m_scannedCount);
 
-    if (m_stopping) {
-        ui->statusbar->showMessage(tr("正在停止扫描…（已扫描 %1 个文件）").arg(scanned));
-    } else {
-        ui->statusbar->showMessage(tr("正在扫描：%1 — 已扫描 %2 个文件")
-                                       .arg(QDir::toNativeSeparators(m_scanDir), scanned));
-    }
+    ui->statusbar->showMessage(tr("正在扫描：%1 — 已扫描 %2 个文件")
+                                    .arg(QDir::toNativeSeparators(m_scanDir), scanned));
 }
 
 void MainWindow::updateElapsed()
@@ -204,7 +197,7 @@ void MainWindow::onScanFinished(qint64 filesScanned, bool stopped)
     m_worker = nullptr;
 
     updateElapsed();      // 停表之前把最终用时定稿
-    setScanning(false);   // 顺带停掉定时器
+    setScanning(false);   // 恢复状态
 
     ui->statusbar->showMessage(stopped
         ? tr("扫描已停止，共扫描 %1 个文件").arg(QLocale().toString(filesScanned))
@@ -222,7 +215,6 @@ void MainWindow::setScanning(bool scanning)
 
     // 只在扫描期间让状态栏每秒自刷新
     if (scanning) {
-        m_stopping = false;
         m_statusTimer.start();
     } else {
         m_statusTimer.stop();
