@@ -136,16 +136,13 @@ void MainWindow::startScan()
     updateStatus();
     updateElapsed();
 
-    // 4. 起工作线程
+    // 4. 起工作线程。ScanWorker 是一次性对象：本次扫描的参数在构造时绑定，
+    //    扫完（finished）就由 deleteLater 销毁，下次扫描重新 new 一个。
     m_thread = new QThread(this);
-    m_worker = new ScanWorker;
+    m_worker = new ScanWorker(m_scanDir, currentThreadCount());
     m_worker->moveToThread(m_thread);
 
-    const QString dir = m_scanDir;
-    const int threadCount = currentThreadCount();
-    connect(m_thread, &QThread::started, m_worker, [worker = m_worker, dir, threadCount] {
-        worker->start(dir, threadCount);
-    });
+    connect(m_thread, &QThread::started, m_worker, &ScanWorker::start);
     connect(m_worker, &ScanWorker::entriesFound, m_model, &FileTableModel::appendEntries);
     connect(m_worker, &ScanWorker::entriesFound, this, &MainWindow::onEntriesFound);
     connect(m_worker, &ScanWorker::finished, this, &MainWindow::onScanFinished);

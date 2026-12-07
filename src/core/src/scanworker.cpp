@@ -28,14 +28,19 @@ int ScanWorker::defaultThreadCount()
     return std::clamp(QThread::idealThreadCount(), 1, kMaxThreads);
 }
 
-ScanWorker::ScanWorker(QObject *parent)
+ScanWorker::ScanWorker(const QString &dir, int threadCount, QObject *parent)
     : QObject(parent)
+    , m_threadCount(threadCount > 0 ? std::clamp(threadCount, 1, kMaxThreads)
+                                    : defaultThreadCount())
 {
+    // 一次扫描的初始状态在这里一次性摆好，start() 里不再有任何"重置"。
+    m_dirQueue.push_back(dir);
 }
 
 ScanWorker::~ScanWorker()
 {
-    // 正常情况下线程已经在 start() 里 join 过了；这里只是兜底，避免还有线程在等队列。
+    // 一次性对象：正常路径下 start() 已经把线程全部 join 过，析构时不该还有活线程。
+    // 这里只是兜底，避免万一有人在扫描中途删掉对象，线程还挂在条件变量上等队列。
     m_stop.store(true, std::memory_order_relaxed);
     m_cv.notify_all();
 }
@@ -63,23 +68,18 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
-void ScanWorker::start(const QString &dir, int threadCount)
+void ScanWorker::start()
 {
-    const int count = threadCount > 0 ? std::clamp(threadCount, 1, kMaxThreads)
-                                      : defaultThreadCount();
-
-    m_stop.store(false, std::memory_order_relaxed);
-    m_scanned.store(0, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_dirQueue.clear();
-        m_dirQueue.push_back(dir);
-        m_busyWorkers = 0;
-    }
+    // 一次性对象：队列、计数、停止标志都在构造时就位，这里不做重置。
+    // 误调第二次（比如事件循环重入）不能真的再起一批线程，直接返回更安全。
+    Q_ASSERT_X(!m_started, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
+    if (m_started)
+        return;
+    m_started = true;
 
     std::vector<std::thread> threads;
-    threads.reserve(count);
-    for (int i = 0; i < count; ++i)
+    threads.reserve(m_threadCount);
+    for (int i = 0; i < m_threadCount; ++i)
         threads.emplace_back([this] { workerLoop(); });
     for (auto &thread : threads)
         thread.join();
