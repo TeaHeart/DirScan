@@ -34,9 +34,8 @@ private slots:
 private:
     void startScan();
     void stopScan();
-    void updateStatus();
-    /// 刷新「用时」标签（与状态栏分开，免得两边的文字互相覆盖）
-    void updateElapsed();
+    /// 刷新「用时」标签和状态栏（状态 + 已扫描条数）：界面文案的唯一写入口
+    void updateScanDisplay();
 
     /// 按 CPU 核心数填线程数下拉框
     void populateThreadCounts();
@@ -55,7 +54,8 @@ private:
     ScanState m_state = ScanState::Ready;
 
     QElapsedTimer m_elapsed;  ///< 本次扫描用时
-    QTimer m_statusTimer;     ///< 每秒刷新一次状态栏，保证用时在没产出时也在走
+    /// 扫描期间每秒刷一次「用时」和状态栏计数：刷新成本固定，不随结果多少变化
+    QTimer m_statusTimer;
     QString m_scanDir;
     qint64 m_scannedCount = 0;
 };

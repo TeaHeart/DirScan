@@ -42,9 +42,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->scanButton, &QPushButton::clicked, this, &MainWindow::onScanButtonClicked);
     connect(ui->clearButton, &QPushButton::clicked, this, &MainWindow::onClearClicked);
 
-    // 扫到大目录里长时间没有新文件时，也要让用时继续走
+    // 每秒刷一次「用时」和状态栏里的已扫描数量。
+    // 计时器要自己跑：扫大目录时可能长时间没有新文件，用时不能靠"有结果才刷新"。
+    // 条数也搭这趟车——每条结果都去 showMessage() 的话，16 线程 × 每 50ms 一批
+    // 就是每秒几百次文本重排，而人眼一年也看不出这中间的区别。
     m_statusTimer.setInterval(1000);
-    connect(&m_statusTimer, &QTimer::timeout, this, &MainWindow::updateElapsed);
+    connect(&m_statusTimer, &QTimer::timeout, this, &MainWindow::updateScanDisplay);
 
     populateThreadCounts();
 }
@@ -196,10 +199,9 @@ void MainWindow::onScanStateChanged(ScanState state)
     case ScanState::Scanning:
         m_elapsed.start();
         m_statusTimer.start();
-        updateElapsed();  // 立刻显示"用时 0.0 秒"，别等第一次 tick
-        break;
+        break;  // 尾部的统一刷新会立刻显示"用时 0.0 秒"，不用等第一次 tick
     case ScanState::Stopping:
-        break;  // 计时器继续跑，状态栏已经写着"正在停止扫描…"
+        break;  // 计时器继续跑，状态栏由尾部统一刷新
     case ScanState::Ready:
     case ScanState::Completed:
     case ScanState::Stopped:
@@ -208,22 +210,32 @@ void MainWindow::onScanStateChanged(ScanState state)
         // 终态之前发出，队列是 FIFO 的，所以 m_scannedCount 就是总数。
         m_worker = nullptr;
         m_statusTimer.stop();
-        updateElapsed();
         break;
     }
 
-    updateStatus();
+    updateScanDisplay();
 }
 
 void MainWindow::onEntriesFound(const FileEntryList &entries)
 {
+    // 只累计，不刷界面：状态栏的条数由 m_statusTimer 每秒统一刷一次。
+    // 终态那一刻的最终数字不受影响——所有 entriesFound 都在终态之前送达，
+    // 而终态会走 onScanStateChanged → updateScanDisplay()。
     m_scannedCount += entries.size();
-    updateStatus();
 }
 
-void MainWindow::updateStatus()
+void MainWindow::updateScanDisplay()
 {
-    // 状态栏的唯一写入口：文案只由状态决定，进行中/收尾都在这里分派。
+    // 界面文案的唯一写入口：「用时」标签和状态栏（状态 + 条数）一把刷完。
+    // 调用点只有两个，都是"这一屏该重画了"：状态迁移、每秒一次的 tick。
+    //
+    // 「用时」只在计时器有效时才动：它只在 Scanning 启动，而停止请求早于 start()
+    // 真正跑起来时走的是 Ready → Stopping → Stopped（见 ScanState），那时一次都
+    // 没计过时——对无效的 QElapsedTimer 调 elapsed() 结果未定义，界面上会蹦出
+    // 一个离谱的数字。标签在 startScan()/清空时已经清过，这里跳过即可。
+    if (m_elapsed.isValid())
+        ui->elapsedLabel->setText(tr("用时 %1").arg(formatElapsed(m_elapsed.elapsed())));
+
     const QString scanned = QLocale().toString(m_scannedCount);
 
     QString msg;
@@ -245,16 +257,4 @@ void MainWindow::updateStatus()
     }
 
     ui->statusbar->showMessage(msg);
-}
-
-void MainWindow::updateElapsed()
-{
-    // 计时器只在 Scanning 时启动。停止请求早于 start() 真正跑起来时走的是
-    // Ready → Stopping → Stopped（见 ScanState），终态照样会进来刷新一次用时，
-    // 而那时一次都没开始计时过。对无效的 QElapsedTimer 调 elapsed() 结果未定义，
-    // 界面上会蹦出一个离谱的用时，所以先判有效。
-    if (!m_elapsed.isValid())
-        return;
-
-    ui->elapsedLabel->setText(tr("用时 %1").arg(formatElapsed(m_elapsed.elapsed())));
 }
