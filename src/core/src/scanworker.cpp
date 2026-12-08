@@ -205,7 +205,12 @@ void ScanWorker::workerLoop()
         // 失败原因，并把错误累计后上报给界面（终态信号要带上统计量，或者单开一个
         // 收尾信号）。详见 docs/dev/01-scan-error-handling.md。
         std::deque<QString> subDirs;
-        for (const auto &entry : QDirListing(dir)) {
+        // IncludeHidden 是必须的：QDirListing 默认会把隐藏项挡掉，而"隐藏"是文件
+        // 属性，不是用户要求过滤的条件。默认档掉的后果是扫描结果静默少条目——在
+        // D:\test 上直接少掉一个 .隐藏文件和一个 .隐藏文件夹里的文件（tests/tst_fileapis.cpp
+        // 里那两行差集就是它）。"." / ".." 另有 IncludeDotAndDotDot 控制，不受影响。
+        for (const auto &entry :
+             QDirListing(dir, QDirListing::IteratorFlag::IncludeHidden)) {
             // 逐条查停止，每条目拿一次 m_queueMutex。看着像是在 16 个线程之间
             // 制造抢锁热点，实测不是：200 万文件 / 16 线程时整个进程也就 5 万条目
             // 每秒（条目成本被 NTFS 元数据读压在百微秒级），锁只被摸到这个量级，
@@ -218,7 +223,7 @@ void ScanWorker::workerLoop()
                     break;
             }
 
-            // ---- 符号链接一律跳过（不跟随）----
+            // ---- 链接一律跳过（不跟随）：符号链接 + junction ----
             //
             // QDirListing 默认不带 ResolveSymlinks，而 isDir() / isFile() 是按目标
             // 类型报的：指向目录的链接会被判成目录、投回队列，再被当成普通目录列出
@@ -229,12 +234,20 @@ void ScanWorker::workerLoop()
             // 宁可漏掉也不要死循环；要跟就得自己维护 visited（canonical 路径）或
             // 加深度上限。
             //
-            // 注意这不完备：Windows 的 junction 不一定被 Qt 报成符号链接（isSymLink()
-            // 可能为 false），那种环这一行挡不住。
+            // junction 必须单独查：它不是符号链接，Qt 对它报 isSymLink() == false、
+            // isDir() == true（Qt 6.8 有专门的 isJunction() / junctionTarget()），
+            // 只靠 isSymLink() 挡不住。实测 D:\test\硬链接 就是一个指向 D:\test\测试链接
+            // 的 junction，扫描结果里同一份内容出现了两条。
+            //
+            // 只在目录上查，不在每个条目上查：isJunction() 要额外 stat 一次，而
+            // 目录通常只占条目的一小部分（200 万文件那种场景下全查就是每一条都多一次
+            // 元数据读）；会绕出环来的只有目录，文件是不是 junction 无所谓。
             if (entry.isSymLink())
                 continue;
 
             if (entry.isDir()) {
+                if (entry.fileInfo().isJunction())
+                    continue;
                 subDirs.push_back(entry.filePath());
                 continue;
             }

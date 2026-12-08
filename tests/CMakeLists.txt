@@ -12,3 +12,9 @@ add_executable(tst_fileapis tst_fileapis.cpp)
 target_link_libraries(tst_fileapis PRIVATE Qt6::Test Qt6::Core)
 
 add_test(NAME tst_fileapis COMMAND tst_fileapis)
+
+# 端到端：拿同一个测试树跑真实扫描，钉住"隐藏项要扫到""链接目录不跟进去"。
+add_executable(tst_scanworker tst_scanworker.cpp)
+target_link_libraries(tst_scanworker PRIVATE Qt6::Test DirScanCore)
+
+add_test(NAME tst_scanworker COMMAND tst_scanworker)
