@@ -19,15 +19,18 @@ Q_DECLARE_METATYPE(FileEntryList)
 /// 扫描器的生命周期状态。由 ScanWorker 单向广播出去（stateChanged），界面只消费。
 ///
 ///   Ready ──start()──> Scanning ──扫完──> Completed
-///                        │
-///                        └──requestStop()──> Stopping ──线程退出──> Stopped
+///     │                   │
+///     │                   └──requestStop()──> Stopping ──线程退出──> Stopped
+///     └──requestStop()──> Stopped
 ///
-/// 一个对象只走一条路径，走到终态（Completed / Stopped）就不再变化；
+/// 一条路径，走到终态（Completed / Stopped）就不再变化；
 /// 所以"结束原因"也由状态表达，不需要另外传一个 stopped 布尔量。
 ///
-/// 一处例外，来自"停止"早于 start()：
-///   - requestStop() 早于 start() 真正跑起来 → Ready 直接进 Stopping，
-///     线程起来后立刻退出，落 Stopped。
+/// 那两条"停止"路径的差别就是"有没有东西可停"：
+///   - 线程已经起了 → Scanning → Stopping：还得收尾，线程退出前可能还会吐出最后几批结果；
+///   - 线程还没起（requestStop() 早于 start()）→ 直接 Stopping 的下一个状态 Stopped：
+///     没有线程可等，中间那个 Stopping（含义是"线程在收尾"）是个假状态，不经过它；
+///     之后再调 start() 也直接返回，不会再开工。
 ///
 /// Stopping 之后只会落 Stopped，不会落 Completed：哪怕停止请求正好落在最后一批
 /// 目录扫完的瞬间、这一轮其实已经扫完了，也照样按"已停止"报——"点过停止就报已停止"

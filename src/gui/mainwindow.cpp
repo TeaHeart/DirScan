@@ -171,8 +171,9 @@ void MainWindow::startScan()
 
 void MainWindow::stopScan()
 {
-    // 按钮/状态栏都由 worker 的 stateChanged(Stopping) 带回来（requestStop 是从
-    // GUI 线程调的，那条连接是直连，界面当场就切到"停止中"）。
+    // 按钮/状态栏都由 worker 的 stateChanged 带回来（requestStop 是从 GUI 线程调的，
+    // 那条连接是直连，界面当场就切到"停止中"；如果扫描线程还没起，带回来的直接就是
+    // 终态 Stopped，见 ScanState）。
     if (m_worker)
         m_worker->requestStop();
 }
@@ -204,6 +205,10 @@ void MainWindow::onScanStateChanged(ScanState state)
         // 终态 = 这一轮结束了：放掉 worker（它随后由线程退出的 deleteLater 释放），
         // 停掉计时器并把最终用时定稿。条数这时已经收齐——所有 entriesFound 都在
         // 终态之前发出，队列是 FIFO 的，所以 m_scannedCount 就是总数。
+        //
+        // 只置空指针、不 delete：Ready → Stopped 这条终态是 requestStop() 在 GUI
+        // 线程里同步发出来的（直连），现在删就是"发信号期间删掉 this"，requestStop()
+        // 返回前还要用 m_queueCv。释放一律交给线程退出后的 deleteLater。
         m_worker = nullptr;
         m_statusTimer.stop();
         break;
@@ -226,9 +231,9 @@ void MainWindow::updateScanDisplay()
     // 调用点只有两个，都是"这一屏该重画了"：状态迁移、每秒一次的 tick。
     //
     // 「用时」只在计时器有效时才动：它只在 Scanning 启动，而停止请求早于 start()
-    // 真正跑起来时走的是 Ready → Stopping → Stopped（见 ScanState），那时一次都
-    // 没计过时——对无效的 QElapsedTimer 调 elapsed() 结果未定义，界面上会蹦出
-    // 一个离谱的数字。标签在 startScan()/清空时已经清过，这里跳过即可。
+    // 真正跑起来时走的是 Ready → Stopped（见 ScanState），那时一次都没计过时——
+    // 对无效的 QElapsedTimer 调 elapsed() 结果未定义，界面上会蹦出一个离谱的数字。
+    // 标签在 startScan()/清空时已经清过，这里跳过即可。
     if (m_elapsed.isValid())
         ui->elapsedLabel->setText(tr("用时 %1").arg(formatElapsed(m_elapsed.elapsed())));
 

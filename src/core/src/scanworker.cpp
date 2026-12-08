@@ -19,6 +19,13 @@ constexpr int kFlushCount = 128;  // 攒够多少条就刷新到表格
 // 出全貌，也不会像原来那三条 if 那样只挡了"进入 Scanning"，其余组合（Stopping →
 // Ready、Ready → Completed 之类）实际放行、靠调用点自律。
 //
+// 两条结构性事实调用点直接依赖，改表时要连它们一起想：
+//   - Scanning 列只有 Ready 行打勾：所以 start() 里"迁不过去"就等于"不是 Ready"，
+//     不必在调用点再判一次 m_state；
+//   - Stopping 列只有 Scanning 行打勾：所以 Stopping 恒等于"线程已经起了、正在收尾"，
+//     Ready 行直接落 Stopped——停止早于 start()，根本没有线程可停，中间那个 Stopping
+//     是个假状态。
+//
 // 没打勾的格子全部静默忽略，不报错也不发信号——这是正常路径：重复
 // requestStop()、终态之后又来一脚、析构兜底时对象早就停了，都落在这些格子里。
 //
@@ -26,7 +33,7 @@ constexpr int kFlushCount = 128;  // 攒够多少条就刷新到表格
 constexpr int  kStateCount = 5;
 constexpr bool kAllowed[kStateCount][kStateCount] = {
     //   from \ to   Ready  Scanning  Stopping  Completed  Stopped
-    /* Ready     */ {false, true,     true,     false,     false},
+    /* Ready     */ {false, true,     false,    false,     true },
     /* Scanning  */ {false, false,    true,     true,      false},
     /* Stopping  */ {false, false,    false,    false,     true },
     /* Completed */ {false, false,    false,    false,     false},
@@ -90,7 +97,7 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
-void ScanWorker::advanceToLocked(ScanState to)
+bool ScanWorker::advanceToLocked(ScanState to)
 {
     // 调用方已经把 m_queueMutex 拿住了——而且必须是扫描线程等待谓词用的那把锁：
     //   1) 谁先改状态，谁的信号就先发出去（否则界面会收到倒退的状态）；
@@ -101,11 +108,15 @@ void ScanWorker::advanceToLocked(ScanState to)
     // 能不能迁移只查 kAllowed 那张表：同一状态不重复迁移（对角线）、终态不再变化
     // （最后两行全空）、只有 Ready 能进 Scanning（Scanning 列只有第一行打勾）
     // 都在表里，不再是三条各管一段的 if。
+    //
+    // 返回值 = 是否真的迁移了。被表挡掉返回 false 且不发信号，调用点据此区分
+    // "迁过去了" 和 "本来就该静默忽略"（比如 start() 撞上"停止早于 start()"）。
     if (!transitionAllowed(m_state, to))
-        return;
+        return false;
 
     m_state = to;
     emit stateChanged(to);
+    return true;
 }
 
 void ScanWorker::start()
@@ -114,18 +125,14 @@ void ScanWorker::start()
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
 
-        // 状态越过 Ready 就意味着 start() 已经跑过了：误调第二次（比如事件循环
-        // 重入）不能真的再起一批线程，直接返回更安全。
-        // Stopping 例外——那是"停止早于 start()"，线程还是得起（起来就会立刻退出），
-        // 否则状态会永远卡在 Stopping 上。
-        if (m_state != ScanState::Ready && m_state != ScanState::Stopping) {
-            Q_ASSERT_X(false, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
+        // 迁不过去就等于"状态不是 Ready"（Scanning 列只有 Ready 行打勾）。其中
+        // 合法的一种是"停止请求早于 start()"——那时状态已经是终态 Stopped，终态
+        // 信号在 requestStop() 里就发出去了，这里既不用再发，也没线程要起。
+        // 其余情况是重复 start()（比如事件循环重入），直接返回同样是安全的。
+        if (!advanceToLocked(ScanState::Scanning)) {
+            Q_ASSERT(m_state == ScanState::Stopped);  // 其它状态只可能是重复 start()
             return;
         }
-
-        // 正常路径 Ready → Scanning；如果界面抢在这之前点了停止，状态已经是
-        // Stopping，advanceToLocked() 会拒绝倒回 Scanning。
-        advanceToLocked(ScanState::Scanning);
     }
 
     std::vector<std::thread> threads;
@@ -142,6 +149,8 @@ void ScanWorker::start()
         std::lock_guard<std::mutex> lock(m_queueMutex);
 
         // 状态还停在 Stopping 说明停止请求确实生效了，否则就是把目录扫完了。
+        // Stopping 现在恒等于"线程跑过又在收尾"（Ready 那条路根本不进这里），所以
+        // 这里读到的 Stopping 一定是本轮真的被打断了。
         // Stopping 一律落 Stopped：停下来时哪怕这一轮其实已经扫完了，也照样按
         // "已停止"报（规则见 ScanState 的说明）。读状态和迁移在同一个锁作用域里，
         // 所以 requestStop() 不可能插进两者之间——过去分成"锁外读、锁内迁"两步时，
@@ -255,12 +264,21 @@ void ScanWorker::requestStop()
 {
     {
         // 状态就是停止标志：写下去的那一刻，workerLoop 里加锁读到 Stopping 的线程
-        // 就知道该收尾了。Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
+        // 就知道该收尾了。
+        //
+        // Ready 要单独拎出来：那时线程还没起，没有"收尾"这回事，直接落终态 Stopped
+        // （表里 Ready → Stopping 是空的，Ready → Stopped 打勾）。不这样分的话，就
+        // 得为了把状态推进到终态而专门把线程起起来、让它们立刻退出。
+        //
+        // 别写成 if (!advanceToLocked(Stopping)) advanceToLocked(Stopped)：第二次
+        // requestStop() 时第一条也会失败（对角线），第二条就会在线程还在跑的时候
+        // 把终态发出去——界面会立刻按"已停止"定稿条数，后面再来的 entriesFound 就丢了。
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        advanceToLocked(ScanState::Stopping);
+        advanceToLocked(m_state == ScanState::Ready ? ScanState::Stopped : ScanState::Stopping);
     }
 
     // 唤醒放在锁外：状态是在 m_queueMutex 里写下去的，等待线程要么还没开始等
     // （会重新判谓词），要么已经挂在 cv 上，所以这里不会丢唤醒。
+    // Ready 那条路径上根本没有线程在等，这次唤醒是空操作。
     m_queueCv.notify_all();  // 唤醒还阻塞在队列上的线程
 }

@@ -53,15 +53,25 @@ public:
 
 public slots:
     /// 阻塞执行：启动所有扫描线程并等待它们结束（因此要放在工作线程里调用）。
-    /// 只能调用一次，第二次调用会直接返回（一次性对象，状态不重置）。
+    /// 只能调用一次。状态已经不是 Ready 时直接返回：其中"停止请求早于 start()"
+    /// 是合法路径（终态在 requestStop() 里已经发过，这里不起线程），其余都是
+    /// 重复 start() 的误用，返回同样安全（一次性对象，状态不重置）。
     void start();
 
     /// 请求停止。线程安全，可随时从别的线程调用。
+    ///
+    /// 状态还是 Ready 时（线程从没起过）直接落终态 Stopped，中间不经过 Stopping——
+    /// 那个状态的含义是"线程在收尾"，没线程时它只是个假状态。
+    /// Ready 这条路径上终态信号是在调用方线程里同步发出的（界面里 requestStop()
+    /// 那条连接是直连），所以槽里不能直接 delete 本对象，要用 deleteLater。
     void requestStop();
 
 signals:
-    /// 状态发生迁移（Ready → Scanning → Stopping → Completed/Stopped）。
+    /// 状态发生迁移（Ready → Scanning → Stopping → Completed/Stopped；
+    /// 或"停止早于 start()"时直接 Ready → Stopped）。
     /// 连接方式由 Qt 自动处理：本对象在工作线程，界面在 GUI 线程，走 queued。
+    /// 例外是 Ready → Stopped 这条——它在 requestStop() 的调用方线程里发出，
+    /// 从界面调用时是直连，所以槽里不能直接 delete 本对象。
     /// 终态同时也是"扫完了"的通知：结果条数以之前 entriesFound 累计的为准
     /// （它们一定都在终态之前发出，见 start() 里的注释）。
     void stateChanged(ScanState state);
@@ -88,9 +98,10 @@ private:
     ///   - 同一状态不重复迁移（对角线全空，不重复发信号）；
     ///   - 终态（Completed / Stopped）不再变化（最后两行全空）；
     ///   - 只有 Ready 能进 Scanning（Scanning 那一列只有 Ready 行打勾），
-    ///     防止"点停止早于 start()"时状态倒回去；
-    ///   - Ready / Scanning 能进 Stopping，Stopping 只落 Stopped
-    ///     （停止请求一旦生效就以"已停止"收场，见 ScanState 的说明）；
+    ///     start() 因此可以只靠返回值判断"该不该开工"；
+    ///   - 只有 Scanning 能进 Stopping（Stopping 那一列只有 Scanning 行打勾），
+    ///     于是 Stopping 恒等于"线程已经起了、正在收尾"；
+    ///   - Ready 直接进 Stopped：停止早于 start()，没有线程可停，也没有"收尾"阶段。
     ///   - "停止"和"扫完"撞在一起时不会把状态卡住：start() 收尾要落哪个终态
     ///     是先读状态再迁移的，规则本身不需要额外开口子。
     /// 表里没打勾的调用一律静默忽略——重复 requestStop()、终态之后再来一脚，
@@ -102,10 +113,12 @@ private:
     ///     （Stopping 之后又收到 Scanning；Stopped 之后又收到 Stopping，卡在"停止中"）；
     ///   - 扫描线程的 cv 等待谓词读 m_state，写入不同锁会丢唤醒。
     ///
-    /// 迁移成功就地广播 stateChanged，调用方不用（也不该）再自己 emit。
+    /// 迁移成功就地广播 stateChanged，调用方不用（也不该）再自己 emit；
+    /// 返回是否真的迁移了（被表挡掉返回 false 且不发信号），调用点据此区分
+    /// "迁过去了"和"本来就该静默忽略"。不想管返回值时直接忽略即可。
     /// 锁由调用方加是有意的：几个调用点各自持有锁时还想做别的事（判一次性、
     /// 定终态），包一层反而会把"读状态"和"迁移"拆成两次拿锁。
-    void advanceToLocked(ScanState to);
+    bool advanceToLocked(ScanState to);
 
     const int m_threadCount;  ///< 扫描线程数，构造时定死；传 <= 0 时取 defaultThreadCount()
 
@@ -125,7 +138,9 @@ private:
     int m_busyWorkers = 0;           ///< 正在遍历目录的线程数
 
     /// 生命周期状态。三重身份：界面的通知源、扫描线程的停止标志、
-    /// start() 的一次性判据（越过 Ready 就意味着 start() 跑过了）。
+    /// start() 的一次性判据（不是 Ready 就意味着 start() 该直接返回）。
+    /// 注意 "Stopped 且没起过线程" 也是一次性判据的一部分：停止早于 start() 时
+    /// 状态直接落到 Stopped，start() 照样不能再开工。
     ///
     /// 普通枚举，不是 atomic：所有读写都在 m_queueMutex 里，连遍历循环里那处
     /// 逐条查停止也是自己开作用域加锁查的（见 workerLoop），没有任何锁外读，
