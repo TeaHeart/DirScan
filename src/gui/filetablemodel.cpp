@@ -43,11 +43,6 @@ QVariant FileTableModel::data(const QModelIndex &index, int role) const
             return QDir::toNativeSeparators(entry.path);
         break;
 
-    case SortRole:
-        if (index.column() == SizeColumn)
-            return QVariant::fromValue(entry.size);
-        return entry.path;
-
     default:
         break;
     }
