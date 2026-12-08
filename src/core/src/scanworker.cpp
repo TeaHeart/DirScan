@@ -42,8 +42,8 @@ ScanWorker::~ScanWorker()
     // 一次性对象：正常路径下 start() 已经把线程全部 join 过，析构时不该还有活线程。
     // 这里只是兜底，避免万一有人在扫描中途删掉对象，线程还挂在条件变量上等队列。
     // 走 advanceTo() 统一迁移，但刻意不发 stateChanged：对象正在析构，没人该再收信号。
-    advanceTo(ScanState::Stopping);
-    m_cv.notify_all();
+    advanceTo(ScanState::Stopping, /*notify=*/false);
+    m_queueCv.notify_all();
 }
 
 bool ScanWorker::stopRequested() const
@@ -75,22 +75,28 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
-bool ScanWorker::advanceTo(ScanState to)
+void ScanWorker::advanceTo(ScanState to, bool notify)
 {
+    // 迁移和广播一起锁住：谁先改状态，谁的信号就先发出去。
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+
     ScanState cur = m_state.load(std::memory_order_acquire);
     for (;;) {
         if (cur == to)
-            return false;  // 已经是这个状态，不重复发信号
+            return;  // 已经是这个状态，不重复发信号
         if (cur == ScanState::Completed || cur == ScanState::Stopped)
-            return false;  // 终态不再变化
+            return;  // 终态不再变化
         if (to == ScanState::Scanning && cur != ScanState::Ready)
-            return false;  // 只有 Ready 能进 Scanning
+            return;  // 只有 Ready 能进 Scanning
 
         // CAS 成功的那一刻就把"停止请求已生效"发布出去（release），
         // 别的线程 acquire 读到 Stopping 即可确定：从现在起该收尾了。
         if (m_state.compare_exchange_weak(cur, to, std::memory_order_acq_rel))
-            return true;
+            break;
     }
+
+    if (notify)
+        emit stateChanged(to);
 }
 
 void ScanWorker::start()
@@ -108,8 +114,7 @@ void ScanWorker::start()
 
     // 正常路径 Ready → Scanning。如果界面抢在 start() 真正跑起来之前就点了停止，
     // 状态已经是 Stopping，advanceTo() 会拒绝倒回 Scanning。
-    if (advanceTo(ScanState::Scanning))
-        emit stateChanged(ScanState::Scanning);
+    advanceTo(ScanState::Scanning);
 
     std::vector<std::thread> threads;
     threads.reserve(m_threadCount);
@@ -125,8 +130,7 @@ void ScanWorker::start()
     const ScanState finalState = (m_state.load(std::memory_order_acquire) == ScanState::Stopping)
                                      ? ScanState::Stopped
                                      : ScanState::Completed;
-    if (advanceTo(finalState))
-        emit stateChanged(finalState);
+    advanceTo(finalState);
 }
 
 void ScanWorker::workerLoop()
@@ -150,8 +154,8 @@ void ScanWorker::workerLoop()
         // ---- 领一个目录 ----
         QString dir;
         {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait(lock, [this] {
+            std::unique_lock<std::mutex> lock(m_queueMutex);
+            m_queueCv.wait(lock, [this] {
                 return stopRequested()
                        || !m_dirQueue.empty()
                        || m_busyWorkers == 0;
@@ -198,12 +202,12 @@ void ScanWorker::workerLoop()
 
         // ---- 交还工作额度，顺便把子目录交给别人 ----
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::lock_guard<std::mutex> lock(m_queueMutex);
             --m_busyWorkers;
             for (auto &sub : subDirs)
                 m_dirQueue.push_back(std::move(sub));
         }
-        m_cv.notify_all();  // 可能是"有新目录了"，也可能是"我干完了，看看是不是该收尾"
+        m_queueCv.notify_all();  // 可能是"有新目录了"，也可能是"我干完了，看看是不是该收尾"
     }
 
     flush();  // 停止时把已经扫到、还没发出去的那批也发出去
@@ -214,8 +218,7 @@ void ScanWorker::requestStop()
     // 状态就是停止标志：CAS 成功的那一刻，workerLoop 里 acquire 读到 Stopping
     // 就知道该收尾了。先落状态再唤醒，被唤醒的线程才不会看不到停止请求又睡回去。
     // Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
-    if (advanceTo(ScanState::Stopping))
-        emit stateChanged(ScanState::Stopping);
+    advanceTo(ScanState::Stopping);
 
-    m_cv.notify_all();  // 唤醒还阻塞在队列上的线程
+    m_queueCv.notify_all();  // 唤醒还阻塞在队列上的线程
 }

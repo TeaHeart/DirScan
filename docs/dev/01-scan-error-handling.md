@@ -255,7 +255,7 @@ if (!dirErrors.isEmpty() && depth == 0)
     m_fatalError = dirErrors.first();
 
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_queueMutex);
     // 上限保护：几十万个拒绝目录会冲爆队列和界面，只留前 kMaxErrors 条明细，其余仅计数
     const int room = kMaxErrors - m_errors.size();
     if (room > 0)
@@ -266,7 +266,7 @@ if (!dirErrors.isEmpty() && depth == 0)
     for (auto &sub : subDirs)
         m_dirQueue.push_back(DirTask{std::move(sub), depth + 1});  // 队列元素带深度，用于防环
 }
-m_cv.notify_all();
+m_queueCv.notify_all();
 ```
 
 队列元素带上 `depth`，配合 `if (depth >= kMaxDepth) { 记一条 TooLong; continue; }` 即可兜住 junction / 挂载点成环。若要做精确去重，需要平台相关的目录身份：Windows 用 `VolumeSerial + FileIndex`，POSIX 用 `st_dev + st_ino`。

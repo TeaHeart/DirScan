@@ -79,15 +79,27 @@ private:
     ///   - 只有 Ready 能进 Scanning（防止"点停止早于 start()"时状态倒回去）；
     ///   - 任何非终态都能直接进终态（"停止"和"扫完"撞在一起时不能把状态卡住），
     ///     另外只有 Ready / Scanning 能进 Stopping。
-    /// @return true 表示真的迁移了，调用方负责发 stateChanged
-    bool advanceTo(ScanState to);
+    ///
+    /// 迁移成功就地广播 stateChanged，调用方不用（也不该）再自己 emit。
+    /// "改状态 + 发信号"必须在同一把锁里完成：否则两个线程各迁移一次时，
+    /// emit 的先后会和 CAS 的先后颠倒，界面就会收到倒退的状态
+    /// （Stopping 之后又收到 Scanning；Stopped 之后又收到 Stopping，卡在"停止中"）。
+    /// @param notify 是否发出 stateChanged；只有析构时的兜底会传 false
+    void advanceTo(ScanState to, bool notify = true);
 
     const int m_threadCount;  ///< 构造函数里夹到 [1, maxThreadCount()] 的线程数
 
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
+    /// 保护目录队列和 m_busyWorkers（与 m_queueCv 配对）。扫描线程领/还目录、
+    /// 判断"队列空且没人干活"都在这把锁里；改状态/发信号不走它，见 m_stateMutex。
+    std::mutex m_queueMutex;
+    /// 目录队列变空/有新目录/请求停止时唤醒扫描线程，配合 m_queueMutex 使用。
+    std::condition_variable m_queueCv;
     std::deque<QString> m_dirQueue;  ///< 待扫描目录，所有扫描线程共享
     int m_busyWorkers = 0;           ///< 正在遍历目录的线程数
+
+    /// 只保护"改状态 + 发信号"这一段，和 m_queueMutex 不相干（别混用：
+    /// 扫描线程读状态是无锁的，锁在这里只为给信号排序）。
+    std::mutex m_stateMutex;
 
     /// 生命周期状态。三重身份：界面的通知源、扫描线程的停止标志、
     /// start() 的一次性判据（越过 Ready 就意味着 start() 跑过了）。
