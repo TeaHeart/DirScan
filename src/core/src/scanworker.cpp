@@ -41,15 +41,17 @@ ScanWorker::~ScanWorker()
 {
     // 一次性对象：正常路径下 start() 已经把线程全部 join 过，析构时不该还有活线程。
     // 这里只是兜底，避免万一有人在扫描中途删掉对象，线程还挂在条件变量上等队列。
-    // 走 advanceTo() 统一迁移，但刻意不发 stateChanged：对象正在析构，没人该再收信号。
-    advanceTo(ScanState::Stopping, /*notify=*/false);
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        // 走同一个迁移入口，但刻意不发 stateChanged：对象正在析构，没人该再收信号。
+        advanceToLocked(ScanState::Stopping, /*notify=*/false);
+    }
     m_queueCv.notify_all();
 }
 
-bool ScanWorker::stopRequested() const
+bool ScanWorker::stopRequestedLocked() const
 {
-    const ScanState state = m_state.load(std::memory_order_acquire);
-    return state == ScanState::Stopping || state == ScanState::Stopped;
+    return m_state == ScanState::Stopping || m_state == ScanState::Stopped;
 }
 
 bool ScanWorker::validateDirectory(const QString &dir, QString *error)
@@ -75,15 +77,14 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
-void ScanWorker::advanceTo(ScanState to, bool notify)
+void ScanWorker::advanceToLocked(ScanState to, bool notify)
 {
-    // 迁移和广播一起锁住，而且必须是扫描线程等待谓词用的那把锁：
+    // 调用方已经把 m_queueMutex 拿住了——而且必须是扫描线程等待谓词用的那把锁：
     //   1) 谁先改状态，谁的信号就先发出去（否则界面会收到倒退的状态）；
-    //   2) 谓词读 m_state，写入与它同锁，notify_all() 才不可能落进
-    //      "判完谓词、还没挂上 cv"的窗口里丢掉。
-    std::lock_guard<std::mutex> lock(m_queueMutex);
-
-    const ScanState cur = m_state.load(std::memory_order_acquire);
+    //   2) 迁移与谓词读的 m_state 同锁，notify_all() 才不可能落进"判完谓词、
+    //      还没挂上 cv"的窗口里丢掉。
+    // 锁内只有一次普通读写，因此 m_state 不需要 atomic，也没有什么内存序可讲。
+    const ScanState cur = m_state;
 
     if (cur == to)
         return;  // 已经是这个状态，不重复发信号
@@ -92,10 +93,7 @@ void ScanWorker::advanceTo(ScanState to, bool notify)
     if (to == ScanState::Scanning && cur != ScanState::Ready)
         return;  // 只有 Ready 能进 Scanning
 
-    // 这里不需要 CAS 重试循环：所有写 m_state 的路径都在这把锁里，读到什么就是
-    // 什么，没有别人能在这几行之间插进来。release 保证"停止请求已生效"对无锁读
-    // 它的地方可见（只有 stopRequested() 是刻意无锁的）。
-    m_state.store(to, std::memory_order_release);
+    m_state = to;
 
     if (notify)
         emit stateChanged(to);
@@ -104,19 +102,22 @@ void ScanWorker::advanceTo(ScanState to, bool notify)
 void ScanWorker::start()
 {
     // 一次性对象：目录队列、状态都在构造时就位，这里不做重置。
-    // 状态越过 Ready 就意味着 start() 已经跑过了：误调第二次（比如事件循环重入）
-    // 不能真的再起一批线程，直接返回更安全。
-    // Stopping 例外——那是"停止早于 start()"，线程还是得起（起来就会立刻退出），
-    // 否则状态会永远卡在 Stopping 上。
-    const ScanState before = m_state.load(std::memory_order_acquire);
-    if (before != ScanState::Ready && before != ScanState::Stopping) {
-        Q_ASSERT_X(false, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
-        return;
-    }
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
 
-    // 正常路径 Ready → Scanning。如果界面抢在 start() 真正跑起来之前就点了停止，
-    // 状态已经是 Stopping，advanceTo() 会拒绝倒回 Scanning。
-    advanceTo(ScanState::Scanning);
+        // 状态越过 Ready 就意味着 start() 已经跑过了：误调第二次（比如事件循环
+        // 重入）不能真的再起一批线程，直接返回更安全。
+        // Stopping 例外——那是"停止早于 start()"，线程还是得起（起来就会立刻退出），
+        // 否则状态会永远卡在 Stopping 上。
+        if (m_state != ScanState::Ready && m_state != ScanState::Stopping) {
+            Q_ASSERT_X(false, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
+            return;
+        }
+
+        // 正常路径 Ready → Scanning；如果界面抢在这之前点了停止，状态已经是
+        // Stopping，advanceToLocked() 会拒绝倒回 Scanning。
+        advanceToLocked(ScanState::Scanning);
+    }
 
     std::vector<std::thread> threads;
     threads.reserve(m_threadCount);
@@ -125,14 +126,19 @@ void ScanWorker::start()
     for (auto &thread : threads)
         thread.join();
 
-    // 收尾：线程都回来了，状态还停在 Stopping 说明停止请求确实生效了，
-    // 否则这一轮就是把目录扫完了。终态就是对外唯一的"结束"通知：此时所有
-    // entriesFound 都已经发出去了（每个线程退出前都会 flush 一次），
-    // 界面按批次累计出来的条数就是总数。
-    const ScanState finalState = (m_state.load(std::memory_order_acquire) == ScanState::Stopping)
-                                     ? ScanState::Stopped
-                                     : ScanState::Completed;
-    advanceTo(finalState);
+    // 收尾：线程都回来了，这一轮结束了。终态就是对外唯一的"结束"通知：此时所有
+    // entriesFound 都已经发出去了（每个线程退出前都会 flush 一次），界面按批次
+    // 累计出来的条数就是总数。
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+
+        // 状态还停在 Stopping 说明停止请求确实生效了，否则就是把目录扫完了。
+        // Stopping 一律落 Stopped：停下来时哪怕这一轮其实已经扫完了，也照样按
+        // "已停止"报（规则见 ScanState 的说明）。读状态和迁移在同一个锁作用域里，
+        // 所以 requestStop() 不可能插进两者之间——过去分成"锁外读、锁内迁"两步时，
+        // 那个窗口会把 Stopping 改写成 Completed，用户点了停止却看到"扫描完成"。
+        advanceToLocked(m_state == ScanState::Stopping ? ScanState::Stopped : ScanState::Completed);
+    }
 }
 
 void ScanWorker::workerLoop()
@@ -158,12 +164,12 @@ void ScanWorker::workerLoop()
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             m_queueCv.wait(lock, [this] {
-                return stopRequested()
+                return stopRequestedLocked()
                        || !m_dirQueue.empty()
                        || m_busyWorkers == 0;
             });
 
-            if (stopRequested())
+            if (stopRequestedLocked())
                 break;
             if (m_dirQueue.empty())
                 break;  // 队列空 + 没有线程在干活 = 全部扫完
@@ -186,8 +192,17 @@ void ScanWorker::workerLoop()
         // 收尾信号）。详见 docs/dev/01-scan-error-handling.md。
         std::deque<QString> subDirs;
         for (const auto &entry : QDirListing(dir)) {
-            if (stopRequested())
-                break;
+            // 逐条查停止，每条目拿一次 m_queueMutex。看着像是在 16 个线程之间
+            // 制造抢锁热点，实测不是：200 万文件 / 16 线程时整个进程也就 5 万条目
+            // 每秒（条目成本被 NTFS 元数据读压在百微秒级），锁只被摸到这个量级，
+            // 而单锁争用要百万次/秒才显形。试过"每 1 / 1024 / 4096 / 16384 个条目
+            // 查一次"四种写法各跑两轮，耗时全落在 36~40s 的 run-to-run 噪声里，
+            // 分辨不出差别。所以这里按"停止延迟最小"选：下一个条目就生效。
+            {
+                std::lock_guard<std::mutex> lock(m_queueMutex);
+                if (stopRequestedLocked())
+                    break;
+            }
 
             // ---- 符号链接一律跳过（不跟随）----
             //
@@ -233,11 +248,14 @@ void ScanWorker::workerLoop()
 
 void ScanWorker::requestStop()
 {
-    // 状态就是停止标志：CAS 成功的那一刻，workerLoop 里 acquire 读到 Stopping
-    // 就知道该收尾了。Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
-    // 状态是在 m_queueMutex 里写下去的（见 advanceTo），所以唤醒放在锁外不会丢：
-    // 等待线程要么还没开始等（会重新判谓词），要么已经挂在 cv 上了。
-    advanceTo(ScanState::Stopping);
+    {
+        // 状态就是停止标志：写下去的那一刻，workerLoop 里加锁读到 Stopping 的线程
+        // 就知道该收尾了。Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        advanceToLocked(ScanState::Stopping);
+    }
 
+    // 唤醒放在锁外：状态是在 m_queueMutex 里写下去的，等待线程要么还没开始等
+    // （会重新判谓词），要么已经挂在 cv 上，所以这里不会丢唤醒。
     m_queueCv.notify_all();  // 唤醒还阻塞在队列上的线程
 }

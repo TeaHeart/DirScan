@@ -6,7 +6,6 @@
 #include <QObject>
 #include <QString>
 
-#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -73,7 +72,12 @@ private:
     /// 是否已经有人请求停止（Stopping / Stopped 都算）。
     /// 这就是过去那个独立的 m_stop 布尔量：状态本身就是停止标志，
     /// 不再维护第二份，免得两者不一致。
-    bool stopRequested() const;
+    ///
+    /// **要求调用方已持有 m_queueMutex**（所以带 Locked）：状态是普通枚举，读写一律
+    /// 在锁里。这个后缀不是装饰——在已经持锁的地方（cv 谓词）再锁一次就是自锁死
+    /// （std::mutex 非递归），所以锁外的调用点（遍历循环）自己开作用域加锁，
+    /// 而不是让这个函数内部再包一层。
+    bool stopRequestedLocked() const;
 
     /// 状态迁移的唯一入口，规则集中在这里：
     ///   - 终态（Completed / Stopped）不再变化，同一状态不重复迁移；
@@ -82,21 +86,25 @@ private:
     ///     另外只有 Ready / Scanning 能进 Stopping；Stopping 之后只会落到 Stopped
     ///     （停止请求一旦生效就以"已停止"收场，见 ScanState 的说明）。
     ///
-    /// 迁移成功就地广播 stateChanged，调用方不用（也不该）再自己 emit。
-    /// 整段在 m_queueMutex 下完成，两个原因（细节见成员声明处）：
+    /// **要求调用方已持有 m_queueMutex**（同 stopRequestedLocked()，所以带 Locked）。
+    /// 迁移和广播必须在同一段临界区里完成，两个原因（细节见 m_queueMutex 声明处）：
     ///   - 信号顺序要跟状态顺序一致，否则界面会收到倒退的状态
     ///     （Stopping 之后又收到 Scanning；Stopped 之后又收到 Stopping，卡在"停止中"）；
     ///   - 扫描线程的 cv 等待谓词读 m_state，写入不同锁会丢唤醒。
+    ///
+    /// 迁移成功就地广播 stateChanged，调用方不用（也不该）再自己 emit。
+    /// 锁由调用方加是有意的：几个调用点各自持有锁时还想做别的事（判一次性、
+    /// 定终态），包一层反而会把"读状态"和"迁移"拆成两次拿锁。
     /// @param notify 是否发出 stateChanged；只有析构时的兜底会传 false
-    void advanceTo(ScanState to, bool notify = true);
+    void advanceToLocked(ScanState to, bool notify = true);
 
     const int m_threadCount;  ///< 构造函数里夹到 [1, maxThreadCount()] 的线程数
 
     /// 一把锁管两件事：目录队列 / m_busyWorkers（与 m_queueCv 配对），
     /// 以及"改状态 + 发 stateChanged"。
     ///
-    /// 状态也归它管不是为了省一把锁，而是必须：扫描线程的 m_queueCv 等待谓词读
-    /// stopRequested()，写 m_state 要是不同锁，requestStop() 的 notify_all() 就可能
+    /// 状态也归它管不是因为省一把锁，而是必须：扫描线程的 m_queueCv 等待谓词读
+    /// m_state，写 m_state 要是不同锁，requestStop() 的 notify_all() 就可能
     /// 落进"谓词判完、还没挂上 cv"的窗口里丢掉，线程睡死、start() 卡在 join()。
     /// 顺带也就把信号顺序钉住了：谁先改状态，谁的信号先发出去。
     /// 代价是 emit 在持锁状态下发出，直连的槽（界面线程里 requestStop() 那条）
@@ -110,10 +118,8 @@ private:
     /// 生命周期状态。三重身份：界面的通知源、扫描线程的停止标志、
     /// start() 的一次性判据（越过 Ready 就意味着 start() 跑过了）。
     ///
-    /// 写一律在 m_queueMutex 里（见 advanceTo）。唯一的无锁读是 workerLoop() 遍历
-    /// 循环里那次 stopRequested()：那里每扫一个文件都要查一次停止，为它加锁就是
-    /// 让 16 个线程按条目抢同一把锁；而换成普通枚举的话，编译器完全可以把这次读
-    /// 提到循环外，扫描线程就再也看不到停止请求了——这才是它必须是 atomic 的原因，
-    /// 和"这里有没有 CAS"无关。
-    std::atomic<ScanState> m_state{ScanState::Ready};
+    /// 普通枚举，不是 atomic：所有读写都在 m_queueMutex 里，连遍历循环里那处
+    /// 逐条查停止也是自己开作用域加锁查的（见 workerLoop），没有任何锁外读，
+    /// 也就不需要原子量和内存序。
+    ScanState m_state = ScanState::Ready;
 };
