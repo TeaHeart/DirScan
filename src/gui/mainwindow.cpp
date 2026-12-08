@@ -249,5 +249,12 @@ void MainWindow::updateStatus()
 
 void MainWindow::updateElapsed()
 {
+    // 计时器只在 Scanning 时启动。停止请求早于 start() 真正跑起来时走的是
+    // Ready → Stopping → Stopped（见 ScanState），终态照样会进来刷新一次用时，
+    // 而那时一次都没开始计时过。对无效的 QElapsedTimer 调 elapsed() 结果未定义，
+    // 界面上会蹦出一个离谱的用时，所以先判有效。
+    if (!m_elapsed.isValid())
+        return;
+
     ui->elapsedLabel->setText(tr("用时 %1").arg(formatElapsed(m_elapsed.elapsed())));
 }
