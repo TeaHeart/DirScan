@@ -109,5 +109,11 @@ private:
 
     /// 生命周期状态。三重身份：界面的通知源、扫描线程的停止标志、
     /// start() 的一次性判据（越过 Ready 就意味着 start() 跑过了）。
+    ///
+    /// 写一律在 m_queueMutex 里（见 advanceTo）。唯一的无锁读是 workerLoop() 遍历
+    /// 循环里那次 stopRequested()：那里每扫一个文件都要查一次停止，为它加锁就是
+    /// 让 16 个线程按条目抢同一把锁；而换成普通枚举的话，编译器完全可以把这次读
+    /// 提到循环外，扫描线程就再也看不到停止请求了——这才是它必须是 atomic 的原因，
+    /// 和"这里有没有 CAS"无关。
     std::atomic<ScanState> m_state{ScanState::Ready};
 };

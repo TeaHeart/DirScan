@@ -83,20 +83,19 @@ void ScanWorker::advanceTo(ScanState to, bool notify)
     //      "判完谓词、还没挂上 cv"的窗口里丢掉。
     std::lock_guard<std::mutex> lock(m_queueMutex);
 
-    ScanState cur = m_state.load(std::memory_order_acquire);
-    for (;;) {
-        if (cur == to)
-            return;  // 已经是这个状态，不重复发信号
-        if (cur == ScanState::Completed || cur == ScanState::Stopped)
-            return;  // 终态不再变化
-        if (to == ScanState::Scanning && cur != ScanState::Ready)
-            return;  // 只有 Ready 能进 Scanning
+    const ScanState cur = m_state.load(std::memory_order_acquire);
 
-        // CAS 成功的那一刻就把"停止请求已生效"发布出去（release），
-        // 别的线程 acquire 读到 Stopping 即可确定：从现在起该收尾了。
-        if (m_state.compare_exchange_weak(cur, to, std::memory_order_acq_rel))
-            break;
-    }
+    if (cur == to)
+        return;  // 已经是这个状态，不重复发信号
+    if (cur == ScanState::Completed || cur == ScanState::Stopped)
+        return;  // 终态不再变化
+    if (to == ScanState::Scanning && cur != ScanState::Ready)
+        return;  // 只有 Ready 能进 Scanning
+
+    // 这里不需要 CAS 重试循环：所有写 m_state 的路径都在这把锁里，读到什么就是
+    // 什么，没有别人能在这几行之间插进来。release 保证"停止请求已生效"对无锁读
+    // 它的地方可见（只有 stopRequested() 是刻意无锁的）。
+    m_state.store(to, std::memory_order_release);
 
     if (notify)
         emit stateChanged(to);
