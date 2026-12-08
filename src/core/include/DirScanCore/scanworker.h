@@ -39,16 +39,16 @@ class DIRSCANCORE_EXPORT ScanWorker : public QObject
 
 public:
     /// @param dir         要扫描的根目录（先用 validateDirectory() 校验过）
-    /// @param threadCount 扫描线程数，<= 0 表示用 defaultThreadCount()
+    /// @param threadCount 扫描线程数，<= 0 表示用 defaultThreadCount()（CPU 核心数）
     explicit ScanWorker(const QString &dir, int threadCount = 0, QObject *parent = nullptr);
 
     /// 校验路径是否是一个可读的文件夹（先只考虑 Windows）。
     /// @param error 失败时写入给用户看的错误描述
     static bool validateDirectory(const QString &dir, QString *error = nullptr);
 
-    /// 可选的线程数上限（给界面上的下拉框用）。
-    static int maxThreadCount();
-    /// 默认线程数：CPU 核心数，夹在 [1, maxThreadCount()]。
+    /// 默认线程数，同时也是界面下拉框的上限：CPU 核心数（探测不到时按 1）。
+    /// 目录遍历主要是 IO 等待，线程数超过核心数没有意义，所以不再单独提供
+    /// maxThreadCount()——"有多少可选"和"默认选哪个"是同一个数。
     static int defaultThreadCount();
 
 public slots:
@@ -107,7 +107,7 @@ private:
     /// 定终态），包一层反而会把"读状态"和"迁移"拆成两次拿锁。
     void advanceToLocked(ScanState to);
 
-    const int m_threadCount;  ///< 构造函数里夹到 [1, maxThreadCount()] 的线程数
+    const int m_threadCount;  ///< 扫描线程数，构造时定死；传 <= 0 时取 defaultThreadCount()
 
     /// 一把锁管两件事：目录队列 / m_busyWorkers（与 m_queueCv 配对），
     /// 以及"改状态 + 发 stateChanged"。

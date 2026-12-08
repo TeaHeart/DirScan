@@ -57,13 +57,11 @@ void MainWindow::populateThreadCounts()
     QComboBox *combo = ui->threadCountCombo;
     combo->clear();
 
-    const int maxThreads = ScanWorker::maxThreadCount();
-    for (int i = 1; i <= maxThreads; ++i)
+    const int cpuCount = ScanWorker::defaultThreadCount();
+    for (int i = 1; i <= cpuCount; ++i)
         combo->addItem(QString::number(i), i);
 
-    const int preferred = ScanWorker::defaultThreadCount();
-    const int index = combo->findData(preferred);
-    combo->setCurrentIndex(index >= 0 ? index : 0);
+    combo->setCurrentIndex(combo->count() - 1);
 }
 
 int MainWindow::currentThreadCount() const

@@ -11,8 +11,7 @@
 #include <vector>
 
 namespace {
-constexpr int    kFlushCount = 128;  // 攒够多少条就刷新到表格
-constexpr int    kMaxThreads = 16;   // 线程数上限，目录再多也别开太多去抢锁
+constexpr int kFlushCount = 128;  // 攒够多少条就刷新到表格
 
 // ---- 状态迁移表：行 = 当前状态，列 = 目标状态，只有打勾的格子能迁移 ----
 //
@@ -49,21 +48,15 @@ bool transitionAllowed(ScanState from, ScanState to)
 }
 } // namespace
 
-int ScanWorker::maxThreadCount()
-{
-    return kMaxThreads;
-}
-
 int ScanWorker::defaultThreadCount()
 {
     // 目录遍历主要是 IO 等待，线程数取 CPU 核心数即可
-    return std::clamp(QThread::idealThreadCount(), 1, kMaxThreads);
+    return std::max(1, QThread::idealThreadCount());
 }
 
 ScanWorker::ScanWorker(const QString &dir, int threadCount, QObject *parent)
     : QObject(parent)
-    , m_threadCount(threadCount > 0 ? std::clamp(threadCount, 1, kMaxThreads)
-                                    : defaultThreadCount())
+    , m_threadCount(threadCount > 0 ? threadCount : defaultThreadCount())
 {
     // 一次扫描的初始状态在这里一次性摆好，start() 里不再有任何"重置"。
     m_dirQueue.push_back(dir);
