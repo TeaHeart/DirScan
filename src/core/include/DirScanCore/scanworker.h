@@ -20,7 +20,7 @@
 ///
 /// 一次扫描 = 一个对象：扫描参数在构造时绑定，start() 只能调用一次，
 /// 走到终态（Completed / Stopped）就可以删掉。要再扫一次就 new 一个新对象——
-/// 目录队列、停止标志这些状态没有"回到初始值"的逻辑，复用只会把上次的残留带进来。
+/// 目录队列、状态机这些没有"回到初始值"的逻辑，复用只会把上次的残留带进来。
 ///
 /// 生命周期状态见 ScanState：每次迁移都通过 stateChanged 单向下发，
 /// 界面据此决定按钮文字/可用性、输入控件禁用、计时器启停和收尾文案。
@@ -69,6 +69,11 @@ private:
     /// 扫描线程的主循环：反复"领目录 → 遍历 → 交还"，直到没有活可干或被要求停止。
     void workerLoop();
 
+    /// 是否已经有人请求停止（Stopping / Stopped 都算）。
+    /// 这就是过去那个独立的 m_stop 布尔量：状态本身就是停止标志，
+    /// 不再维护第二份，免得两者不一致。
+    bool stopRequested() const;
+
     /// 状态迁移的唯一入口，规则集中在这里：
     ///   - 终态（Completed / Stopped）不再变化，同一状态不重复迁移；
     ///   - 只有 Ready 能进 Scanning（防止"点停止早于 start()"时状态倒回去）；
@@ -84,7 +89,7 @@ private:
     std::deque<QString> m_dirQueue;  ///< 待扫描目录，所有扫描线程共享
     int m_busyWorkers = 0;           ///< 正在遍历目录的线程数
 
-    bool m_started = false;                       ///< start() 只许跑一次
+    /// 生命周期状态。三重身份：界面的通知源、扫描线程的停止标志、
+    /// start() 的一次性判据（越过 Ready 就意味着 start() 跑过了）。
     std::atomic<ScanState> m_state{ScanState::Ready};
-    std::atomic_bool m_stop{false};
 };

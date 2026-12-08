@@ -41,8 +41,15 @@ ScanWorker::~ScanWorker()
 {
     // 一次性对象：正常路径下 start() 已经把线程全部 join 过，析构时不该还有活线程。
     // 这里只是兜底，避免万一有人在扫描中途删掉对象，线程还挂在条件变量上等队列。
-    m_stop.store(true, std::memory_order_relaxed);
+    // 走 advanceTo() 统一迁移，但刻意不发 stateChanged：对象正在析构，没人该再收信号。
+    advanceTo(ScanState::Stopping);
     m_cv.notify_all();
+}
+
+bool ScanWorker::stopRequested() const
+{
+    const ScanState state = m_state.load(std::memory_order_acquire);
+    return state == ScanState::Stopping || state == ScanState::Stopped;
 }
 
 bool ScanWorker::validateDirectory(const QString &dir, QString *error)
@@ -79,8 +86,8 @@ bool ScanWorker::advanceTo(ScanState to)
         if (to == ScanState::Scanning && cur != ScanState::Ready)
             return false;  // 只有 Ready 能进 Scanning
 
-        // CAS 成功的那一刻同时把之前写的 m_stop 发布出去（release），
-        // 所以"状态已经是 Stopping"必然意味着"停止请求已经落地"。
+        // CAS 成功的那一刻就把"停止请求已生效"发布出去（release），
+        // 别的线程 acquire 读到 Stopping 即可确定：从现在起该收尾了。
         if (m_state.compare_exchange_weak(cur, to, std::memory_order_acq_rel))
             return true;
     }
@@ -88,12 +95,16 @@ bool ScanWorker::advanceTo(ScanState to)
 
 void ScanWorker::start()
 {
-    // 一次性对象：目录队列、停止标志都在构造时就位，这里不做重置。
-    // 误调第二次（比如事件循环重入）不能真的再起一批线程，直接返回更安全。
-    Q_ASSERT_X(!m_started, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
-    if (m_started)
+    // 一次性对象：目录队列、状态都在构造时就位，这里不做重置。
+    // 状态越过 Ready 就意味着 start() 已经跑过了：误调第二次（比如事件循环重入）
+    // 不能真的再起一批线程，直接返回更安全。
+    // Stopping 例外——那是"停止早于 start()"，线程还是得起（起来就会立刻退出），
+    // 否则状态会永远卡在 Stopping 上。
+    const ScanState before = m_state.load(std::memory_order_acquire);
+    if (before != ScanState::Ready && before != ScanState::Stopping) {
+        Q_ASSERT_X(false, "ScanWorker::start", "ScanWorker 是一次性对象，不能重复 start()");
         return;
-    m_started = true;
+    }
 
     // 正常路径 Ready → Scanning。如果界面抢在 start() 真正跑起来之前就点了停止，
     // 状态已经是 Stopping，advanceTo() 会拒绝倒回 Scanning。
@@ -107,11 +118,13 @@ void ScanWorker::start()
     for (auto &thread : threads)
         thread.join();
 
-    // 收尾：以这一瞬间的停止标志决定落在哪个终态，并强制终态可达。
-    // 终态就是对外唯一的"结束"通知：此时所有 entriesFound 都已经发出去了
-    // （每个线程退出前都会 flush 一次），界面按批次累计出来的条数就是总数。
-    const ScanState finalState = m_stop.load(std::memory_order_relaxed) ? ScanState::Stopped
-                                                                      : ScanState::Completed;
+    // 收尾：线程都回来了，状态还停在 Stopping 说明停止请求确实生效了，
+    // 否则这一轮就是把目录扫完了。终态就是对外唯一的"结束"通知：此时所有
+    // entriesFound 都已经发出去了（每个线程退出前都会 flush 一次），
+    // 界面按批次累计出来的条数就是总数。
+    const ScanState finalState = (m_state.load(std::memory_order_acquire) == ScanState::Stopping)
+                                     ? ScanState::Stopped
+                                     : ScanState::Completed;
     if (advanceTo(finalState))
         emit stateChanged(finalState);
 }
@@ -139,12 +152,12 @@ void ScanWorker::workerLoop()
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             m_cv.wait(lock, [this] {
-                return m_stop.load(std::memory_order_relaxed)
+                return stopRequested()
                        || !m_dirQueue.empty()
                        || m_busyWorkers == 0;
             });
 
-            if (m_stop.load(std::memory_order_relaxed))
+            if (stopRequested())
                 break;
             if (m_dirQueue.empty())
                 break;  // 队列空 + 没有线程在干活 = 全部扫完
@@ -167,7 +180,7 @@ void ScanWorker::workerLoop()
         // 收尾信号）。详见 docs/dev/01-scan-error-handling.md。
         std::deque<QString> subDirs;
         for (const auto &entry : QDirListing(dir)) {
-            if (m_stop.load(std::memory_order_relaxed))
+            if (stopRequested())
                 break;
 
             if (entry.isDir()) {
@@ -198,10 +211,8 @@ void ScanWorker::workerLoop()
 
 void ScanWorker::requestStop()
 {
-    // 先落停止标志（workerLoop 每处理一个条目都会查它），状态只是给界面看的。
-    // 顺序不能反：状态一旦是 Stopping，就必须意味着停止请求已经生效。
-    m_stop.store(true, std::memory_order_relaxed);
-
+    // 状态就是停止标志：CAS 成功的那一刻，workerLoop 里 acquire 读到 Stopping
+    // 就知道该收尾了。先落状态再唤醒，被唤醒的线程才不会看不到停止请求又睡回去。
     // Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
     if (advanceTo(ScanState::Stopping))
         emit stateChanged(ScanState::Stopping);
