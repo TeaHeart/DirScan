@@ -15,6 +15,40 @@ namespace {
 constexpr int    kFlushCount = 128;  // 攒够多少条就刷新到表格
 constexpr qint64 kFlushMs    = 50;   // 或者距上次刷新超过多少毫秒
 constexpr int    kMaxThreads = 16;   // 线程数上限，目录再多也别开太多去抢锁
+
+// ---- 状态迁移表：行 = 当前状态，列 = 目标状态，只有打勾的格子能迁移 ----
+//
+// 写成表而不是一串 if，是因为"哪些组合合法"就是这个状态机的全部内容：表一眼能看
+// 出全貌，也不会像原来那三条 if 那样只挡了"进入 Scanning"，其余组合（Stopping →
+// Ready、Ready → Completed 之类）实际放行、靠调用点自律。
+//
+// 没打勾的格子全部静默忽略，不报错也不发信号——这是正常路径：重复
+// requestStop()、终态之后又来一脚、析构兜底时对象早就停了，都落在这些格子里。
+//
+// 行序必须跟 ScanState 的声明顺序一致（下面的 static_assert 钉着）。
+constexpr int  kStateCount = 5;
+constexpr bool kAllowed[kStateCount][kStateCount] = {
+    //   from \ to   Ready  Scanning  Stopping  Completed  Stopped
+    /* Ready     */ {false, true,     true,     false,     false},
+    /* Scanning  */ {false, false,    true,     true,      false},
+    /* Stopping  */ {false, false,    false,    false,     true },
+    /* Completed */ {false, false,    false,    false,     false},
+    /* Stopped   */ {false, false,    false,    false,     false},
+};
+
+// 表的行列只要跟枚举错开一位，运行期就变成"该迁移的被挡掉"，所以把首尾钉死。
+static_assert(static_cast<int>(ScanState::Ready) == 0, "迁移表的行序必须跟 ScanState 一致");
+static_assert(static_cast<int>(ScanState::Stopped) == kStateCount - 1,
+              "迁移表的行序必须跟 ScanState 一致：加了新状态就得同步加行列");
+
+bool transitionAllowed(ScanState from, ScanState to)
+{
+    const int f = static_cast<int>(from);
+    const int t = static_cast<int>(to);
+    if (f < 0 || f >= kStateCount || t < 0 || t >= kStateCount)
+        return false;  // 枚举里塞了没登记的值：一律当不允许，不在这里崩
+    return kAllowed[f][t];
+}
 } // namespace
 
 int ScanWorker::maxThreadCount()
@@ -84,14 +118,12 @@ void ScanWorker::advanceToLocked(ScanState to, bool notify)
     //   2) 迁移与谓词读的 m_state 同锁，notify_all() 才不可能落进"判完谓词、
     //      还没挂上 cv"的窗口里丢掉。
     // 锁内只有一次普通读写，因此 m_state 不需要 atomic，也没有什么内存序可讲。
-    const ScanState cur = m_state;
-
-    if (cur == to)
-        return;  // 已经是这个状态，不重复发信号
-    if (cur == ScanState::Completed || cur == ScanState::Stopped)
-        return;  // 终态不再变化
-    if (to == ScanState::Scanning && cur != ScanState::Ready)
-        return;  // 只有 Ready 能进 Scanning
+    //
+    // 能不能迁移只查 kAllowed 那张表：同一状态不重复迁移（对角线）、终态不再变化
+    // （最后两行全空）、只有 Ready 能进 Scanning（Scanning 列只有第一行打勾）
+    // 都在表里，不再是三条各管一段的 if。
+    if (!transitionAllowed(m_state, to))
+        return;
 
     m_state = to;
 

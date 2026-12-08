@@ -79,12 +79,18 @@ private:
     /// 而不是让这个函数内部再包一层。
     bool stopRequestedLocked() const;
 
-    /// 状态迁移的唯一入口，规则集中在这里：
-    ///   - 终态（Completed / Stopped）不再变化，同一状态不重复迁移；
-    ///   - 只有 Ready 能进 Scanning（防止"点停止早于 start()"时状态倒回去）；
-    ///   - 任何非终态都能直接进终态（"停止"和"扫完"撞在一起时不能把状态卡住），
-    ///     另外只有 Ready / Scanning 能进 Stopping；Stopping 之后只会落到 Stopped
-    ///     （停止请求一旦生效就以"已停止"收场，见 ScanState 的说明）。
+    /// 状态迁移的唯一入口。合不合法查 scanworker.cpp 里的 kAllowed 表
+    /// （行 = 当前状态，列 = 目标状态，只有打勾的格子能迁）：
+    ///   - 同一状态不重复迁移（对角线全空，不重复发信号）；
+    ///   - 终态（Completed / Stopped）不再变化（最后两行全空）；
+    ///   - 只有 Ready 能进 Scanning（Scanning 那一列只有 Ready 行打勾），
+    ///     防止"点停止早于 start()"时状态倒回去；
+    ///   - Ready / Scanning 能进 Stopping，Stopping 只落 Stopped
+    ///     （停止请求一旦生效就以"已停止"收场，见 ScanState 的说明）；
+    ///   - "停止"和"扫完"撞在一起时不会把状态卡住：start() 收尾要落哪个终态
+    ///     是先读状态再迁移的，规则本身不需要额外开口子。
+    /// 表里没打勾的调用一律静默忽略——重复 requestStop()、终态之后再来一脚，
+    /// 都是正常路径，不该断言也不该发信号。
     ///
     /// **要求调用方已持有 m_queueMutex**（同 stopRequestedLocked()，所以带 Locked）。
     /// 迁移和广播必须在同一段临界区里完成，两个原因（细节见 m_queueMutex 声明处）：
