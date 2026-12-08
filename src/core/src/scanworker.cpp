@@ -2,7 +2,6 @@
 
 #include <QDir>
 #include <QDirListing>   // Qt 6.8 新增，惰性迭代，对大文件夹友好
-#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QThread>
 
@@ -13,7 +12,6 @@
 
 namespace {
 constexpr int    kFlushCount = 128;  // 攒够多少条就刷新到表格
-constexpr qint64 kFlushMs    = 50;   // 或者距上次刷新超过多少毫秒
 constexpr int    kMaxThreads = 16;   // 线程数上限，目录再多也别开太多去抢锁
 
 // ---- 状态迁移表：行 = 当前状态，列 = 目标状态，只有打勾的格子能迁移 ----
@@ -165,15 +163,11 @@ void ScanWorker::workerLoop()
     FileEntryList batch;
     batch.reserve(kFlushCount);
 
-    QElapsedTimer flushTimer;
-    flushTimer.start();
-
-    const auto flush = [this, &batch, &flushTimer]() {
+    const auto flush = [this, &batch]() {
         if (batch.isEmpty())
             return;
         emit entriesFound(batch);
         batch.clear();
-        flushTimer.restart();
     };
 
     for (;;) {
@@ -247,7 +241,7 @@ void ScanWorker::workerLoop()
 
             batch.append(FileEntry{entry.filePath(), static_cast<qint64>(entry.size())});
 
-            if (batch.size() >= kFlushCount || flushTimer.elapsed() >= kFlushMs)
+            if (batch.size() >= kFlushCount)
                 flush();
         }
 
