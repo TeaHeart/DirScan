@@ -77,8 +77,11 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
 
 void ScanWorker::advanceTo(ScanState to, bool notify)
 {
-    // 迁移和广播一起锁住：谁先改状态，谁的信号就先发出去。
-    std::lock_guard<std::mutex> lock(m_stateMutex);
+    // 迁移和广播一起锁住，而且必须是扫描线程等待谓词用的那把锁：
+    //   1) 谁先改状态，谁的信号就先发出去（否则界面会收到倒退的状态）；
+    //   2) 谓词读 m_state，写入与它同锁，notify_all() 才不可能落进
+    //      "判完谓词、还没挂上 cv"的窗口里丢掉。
+    std::lock_guard<std::mutex> lock(m_queueMutex);
 
     ScanState cur = m_state.load(std::memory_order_acquire);
     for (;;) {
@@ -216,8 +219,9 @@ void ScanWorker::workerLoop()
 void ScanWorker::requestStop()
 {
     // 状态就是停止标志：CAS 成功的那一刻，workerLoop 里 acquire 读到 Stopping
-    // 就知道该收尾了。先落状态再唤醒，被唤醒的线程才不会看不到停止请求又睡回去。
-    // Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
+    // 就知道该收尾了。Ready 也可能命中：界面抢在 start() 真正跑起来之前就点了停止。
+    // 状态是在 m_queueMutex 里写下去的（见 advanceTo），所以唤醒放在锁外不会丢：
+    // 等待线程要么还没开始等（会重新判谓词），要么已经挂在 cv 上了。
     advanceTo(ScanState::Stopping);
 
     m_queueCv.notify_all();  // 唤醒还阻塞在队列上的线程
