@@ -25,10 +25,14 @@ Q_DECLARE_METATYPE(FileEntryList)
 /// 一个对象只走一条路径，走到终态（Completed / Stopped）就不再变化；
 /// 所以"结束原因"也由状态表达，不需要另外传一个 stopped 布尔量。
 ///
-/// 两处例外，都来自"停止"与"扫完"撞在一起：
-///   - requestStop() 早于 start() 真正跑起来 → Ready 直接进 Stopping；
-///   - 停止请求正好落在最后一批目录扫完的瞬间 → Stopping 直接进 Completed
-///     （停止请求来晚了一步，这一轮确实扫完了，就按扫完报）。
+/// 一处例外，来自"停止"早于 start()：
+///   - requestStop() 早于 start() 真正跑起来 → Ready 直接进 Stopping，
+///     线程起来后立刻退出，落 Stopped。
+///
+/// Stopping 之后只会落 Stopped，不会落 Completed：哪怕停止请求正好落在最后一批
+/// 目录扫完的瞬间、这一轮其实已经扫完了，也照样按"已停止"报——"点过停止就报已停止"
+/// 是唯一规则。要区分"真被打断"和"停止来晚了一步"，扫描器得额外跟踪有没有目录被
+/// 放弃，收益不值这个复杂度。
 enum class ScanState {
     Ready,      ///< 就绪：对象已构造，扫描还没开始
     Scanning,   ///< 扫描中：扫描线程正在跑
