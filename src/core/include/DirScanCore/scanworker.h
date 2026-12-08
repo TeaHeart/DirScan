@@ -22,6 +22,11 @@
 /// 走到终态（Completed / Stopped）就可以删掉。要再扫一次就 new 一个新对象——
 /// 目录队列、状态机这些没有"回到初始值"的逻辑，复用只会把上次的残留带进来。
 ///
+/// "只在终态之后删"是硬要求，析构里没有任何兜底：扫描中途删对象时，线程还在读
+/// this 上的 m_queueMutex、还在 flush() 里 emit，析构就算 notify_all() 也只会把
+/// "卡在条件变量上"变成"立刻踩到已销毁的 mutex"，救不了命，还更容易把 UAF 藏起来。
+/// 正常路径由 start() 的 join 保证——它回来时线程已经全部结束。
+///
 /// 生命周期状态见 ScanState：每次迁移都通过 stateChanged 单向下发，
 /// 界面据此决定按钮文字/可用性、输入控件禁用、计时器启停和收尾文案。
 /// 终态就是唯一的"结束信号"，不再另发一个 finished——免得两套信号还得对齐。
@@ -36,7 +41,6 @@ public:
     /// @param dir         要扫描的根目录（先用 validateDirectory() 校验过）
     /// @param threadCount 扫描线程数，<= 0 表示用 defaultThreadCount()
     explicit ScanWorker(const QString &dir, int threadCount = 0, QObject *parent = nullptr);
-    ~ScanWorker() override;
 
     /// 校验路径是否是一个可读的文件夹（先只考虑 Windows）。
     /// @param error 失败时写入给用户看的错误描述
@@ -101,8 +105,7 @@ private:
     /// 迁移成功就地广播 stateChanged，调用方不用（也不该）再自己 emit。
     /// 锁由调用方加是有意的：几个调用点各自持有锁时还想做别的事（判一次性、
     /// 定终态），包一层反而会把"读状态"和"迁移"拆成两次拿锁。
-    /// @param notify 是否发出 stateChanged；只有析构时的兜底会传 false
-    void advanceToLocked(ScanState to, bool notify = true);
+    void advanceToLocked(ScanState to);
 
     const int m_threadCount;  ///< 构造函数里夹到 [1, maxThreadCount()] 的线程数
 

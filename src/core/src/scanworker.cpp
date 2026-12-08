@@ -71,18 +71,6 @@ ScanWorker::ScanWorker(const QString &dir, int threadCount, QObject *parent)
     m_dirQueue.push_back(dir);
 }
 
-ScanWorker::~ScanWorker()
-{
-    // 一次性对象：正常路径下 start() 已经把线程全部 join 过，析构时不该还有活线程。
-    // 这里只是兜底，避免万一有人在扫描中途删掉对象，线程还挂在条件变量上等队列。
-    {
-        std::lock_guard<std::mutex> lock(m_queueMutex);
-        // 走同一个迁移入口，但刻意不发 stateChanged：对象正在析构，没人该再收信号。
-        advanceToLocked(ScanState::Stopping, /*notify=*/false);
-    }
-    m_queueCv.notify_all();
-}
-
 bool ScanWorker::stopRequestedLocked() const
 {
     return m_state == ScanState::Stopping || m_state == ScanState::Stopped;
@@ -111,7 +99,7 @@ bool ScanWorker::validateDirectory(const QString &dir, QString *error)
     return true;
 }
 
-void ScanWorker::advanceToLocked(ScanState to, bool notify)
+void ScanWorker::advanceToLocked(ScanState to)
 {
     // 调用方已经把 m_queueMutex 拿住了——而且必须是扫描线程等待谓词用的那把锁：
     //   1) 谁先改状态，谁的信号就先发出去（否则界面会收到倒退的状态）；
@@ -126,9 +114,7 @@ void ScanWorker::advanceToLocked(ScanState to, bool notify)
         return;
 
     m_state = to;
-
-    if (notify)
-        emit stateChanged(to);
+    emit stateChanged(to);
 }
 
 void ScanWorker::start()
