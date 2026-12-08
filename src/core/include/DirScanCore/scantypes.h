@@ -42,3 +42,18 @@ enum class ScanState {
 };
 
 Q_DECLARE_METATYPE(ScanState)
+
+/// 把上面这些类型注册进 Qt 的元类型系统。
+///
+/// 这是 ScanWorker 的契约的一部分：entriesFound / stateChanged 都是跨线程的 queued
+/// 连接，参数类型没注册过的话连接会在运行期静默失效——信号发出去，槽不执行，没有
+/// 任何报错、也没有断言。这种事不该由每个使用方各自去记（之前就是散在 GUI 的构造
+/// 函数里，别的使用方只会踩坑），所以由内核提供一个入口。
+///
+/// 幂等，多线程同时调也安全；在开始用 ScanWorker 之前调一次即可。
+inline void registerDirScanMetaTypes()
+{
+    qRegisterMetaType<FileEntry>("FileEntry");
+    qRegisterMetaType<FileEntryList>("FileEntryList");
+    qRegisterMetaType<ScanState>("ScanState");
+}

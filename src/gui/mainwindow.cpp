@@ -19,9 +19,9 @@ MainWindow::MainWindow(QWidget *parent)
 {
     ui->setupUi(this);
 
-    // 跨线程传 FileEntryList / ScanState 需要注册
-    qRegisterMetaType<FileEntryList>("FileEntryList");
-    qRegisterMetaType<ScanState>("ScanState");
+    // 跨线程传 FileEntryList / ScanState 需要注册；这是 core 的契约，入口也在 core，
+    // 界面只负责在开始用之前调一次。
+    registerDirScanMetaTypes();
 
     m_model = new FileTableModel(this);
     ui->resultTable->setModel(m_model);
