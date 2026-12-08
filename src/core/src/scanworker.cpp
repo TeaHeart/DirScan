@@ -190,6 +190,22 @@ void ScanWorker::workerLoop()
             if (stopRequested())
                 break;
 
+            // ---- 符号链接一律跳过（不跟随）----
+            //
+            // QDirListing 默认不带 ResolveSymlinks，而 isDir() / isFile() 是按目标
+            // 类型报的：指向目录的链接会被判成目录、投回队列，再被当成普通目录列出
+            // 一遍。自引用的链接（ln -s . 自己、或指向祖先目录）于是让目录队列无限
+            // 增长——内存涨、扫描永不结束、界面永远停在"正在扫描"。
+            //
+            // 代价是链接后面的真实文件扫不到。对"看看这个文件夹里有什么"这个用途，
+            // 宁可漏掉也不要死循环；要跟就得自己维护 visited（canonical 路径）或
+            // 加深度上限。
+            //
+            // 注意这不完备：Windows 的 junction 不一定被 Qt 报成符号链接（isSymLink()
+            // 可能为 false），那种环这一行挡不住。
+            if (entry.isSymLink())
+                continue;
+
             if (entry.isDir()) {
                 subDirs.push_back(entry.filePath());
                 continue;
