@@ -28,9 +28,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     QHeaderView *header = ui->resultTable->horizontalHeader();
     header->setSectionResizeMode(FileTableModel::PathColumn, QHeaderView::Stretch);
-    // 大小列默认 100px，但允许用户拖动调整
-    header->setSectionResizeMode(FileTableModel::SizeColumn, QHeaderView::Interactive);
-    header->setMinimumSectionSize(60);
+    header->setSectionResizeMode(FileTableModel::SizeColumn, QHeaderView::Fixed);
     ui->resultTable->setColumnWidth(FileTableModel::SizeColumn, 100);
     header->setStretchLastSection(false);
     ui->resultTable->verticalHeader()->setVisible(false);
