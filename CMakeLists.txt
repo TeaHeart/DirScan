@@ -24,3 +24,10 @@ qt_standard_project_setup()
 #   src/gui/    界面（可执行程序），头文件都是内部实现，直接平铺
 add_subdirectory(src/core)
 add_subdirectory(src/gui)
+
+# 测试（CTest，默认 ON）。跑的是 tests/ 下的 Qt API 探针，测试树在 D:\test；
+# 目录不存在时整轮 QSKIP，所以别的机器上 ctest 也不会红。
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
